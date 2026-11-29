@@ -329,6 +329,15 @@ fn translate(e: WindowEvent) -> Option<Event> {
             let (x, y) = display::map_point(x, y);
             let (x, y) = (x as i32, y as i32);
             crate::touch::on_touch(phase, finger, x, y);
+            // 主手指同步鼠标位置：移动端后端只为 Down/Up 合成鼠标**按键**、
+            // 不为 Down 合成 Move——鼠标位置若不在此跟随，纯 tap 的按键坐标
+            // 就是陈旧值（首次触摸 = 0,0），命中落到左上角或被丢弃。
+            // 与 `on_touch` 同源：引擎事件 = 唯一事实源。
+            if finger == 0
+                && matches!(phase, TouchPhase::Started | TouchPhase::Moved)
+            {
+                mouse::set_pos(x, y);
+            }
             Some(Event::Touch {
                 phase,
                 finger,
