@@ -6,8 +6,9 @@
 //! 用）。驱动模型：**每帧调 [`Video::update`]
 //! 推进解码与上传**（dt = 帧间隔），随后正常 present。
 //!
-//! 音轨：[`VideoSystem::open`] 为纯视频；带音轨的 `open_with_audio` 需
-//! mixer StreamVoice（经桥层开放，后续批次）。
+//! 音轨：[`VideoSystem::open`] / [`VideoSystem::open_with_audio`] 打开的
+//! 视频都会挂音轨（`open` 走绑定层发起的流式声部；无音轨/坏音轨退纯视频）。
+//! 声音随 [`Video::update`] 的时钟推入 `pygame.mixer` 声部。
 //!
 //! 硬解唯一策略：平台无硬件 H.264 解码器时 `open` 返回
 //! `VideoError::NoHardwareDecoder`，不落软解兜底（批次 G 契约）。
@@ -42,6 +43,19 @@ impl VideoSystem {
     pub fn open(&self, path: impl Into<String>) -> Result<Video, VideoError> {
         Ok(Video {
             inner: pollster::block_on(self.inner.open(path))?,
+            frame_cache: std::cell::RefCell::new(None),
+        })
+    }
+
+    /// 带音轨打开（`voice` 由 mixer 的 `open_stream_voice` 发放——引擎线程
+    /// 取，worker 线程只推帧）。无音轨/坏音轨返回 Err（调用方回退纯视频）。
+    pub fn open_with_audio(
+        &self,
+        path: impl Into<String>,
+        voice: starfish_audio::StreamVoice,
+    ) -> Result<Video, VideoError> {
+        Ok(Video {
+            inner: pollster::block_on(self.inner.open_with_audio(path, voice))?,
             frame_cache: std::cell::RefCell::new(None),
         })
     }
@@ -151,5 +165,11 @@ impl Video {
     /// 静音开关
     pub fn set_muted(&self, muted: bool) {
         self.inner.set_muted(muted);
+    }
+
+    /// 声部累计已接受帧数（诊断口：持续增长 = 混音回调在消费；
+    /// 卡在 16384 帧（≈340ms@48k）= 环满、没人读，音轨没到设备）
+    pub fn audio_pushed_frames(&self) -> u64 {
+        self.inner.audio_pushed_frames()
     }
 }

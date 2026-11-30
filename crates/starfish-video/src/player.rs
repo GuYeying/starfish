@@ -208,6 +208,12 @@ impl Video {
         }
     }
 
+    /// 音轨声部累计已接受帧数（诊断口：持续增长 = 混音回调在消费；
+    /// 停在环容量 16384 帧 = 环满没人读，音轨没到设备）
+    pub fn audio_pushed_frames(&self) -> u64 {
+        self.audio.as_ref().map(|p| p.pushed_frames()).unwrap_or(0)
+    }
+
     /// 流已结束
     pub fn ended(&self) -> bool {
         self.ended

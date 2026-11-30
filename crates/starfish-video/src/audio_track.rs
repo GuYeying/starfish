@@ -278,6 +278,15 @@ impl AudioPump {
     }
 }
 
+impl Drop for AudioPump {
+    /// 泵释放即收尾声部：短淡出后置 closed（环内残余由混音回调按淡出增益
+    /// 排空），随后被 mixer 的 `retain(!closed)` 摘除——反复 open（循环
+    /// 播放/切片）不会在混音器里累积静音声部
+    fn drop(&mut self) {
+        self.voice.fade_out_and_close(150);
+    }
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;

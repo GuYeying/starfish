@@ -154,15 +154,23 @@ impl Inner {
         self.stream_voices
             .retain(|v| !v.closed.load(Ordering::Relaxed));
         for v in &self.stream_voices {
-            if v.muted.load(Ordering::Relaxed) || v.paused.load(Ordering::Relaxed) {
+            // 静音**不跳过读取**：环必须持续被消费，否则推方背压卡在环容量
+            // （视频音轨会停在 ~340ms），取消静音后放的是旧数据、A/V 脱节。
+            // 静音只把增益压到 0，消费节奏不变。
+            if v.paused.load(Ordering::Relaxed) {
                 continue;
             }
+            let muted = v.muted.load(Ordering::Relaxed);
             scratch.fill(StereoFrame::SILENT);
             let written = v.ring.read(&mut scratch[..output.len()]);
             if written == 0 {
                 continue;
             }
-            let mut g = master_vol * *v.volume.lock().unwrap();
+            let mut g = if muted {
+                0.0
+            } else {
+                master_vol * *v.volume.lock().unwrap()
+            };
             let pan = *v.pan.lock().unwrap();
             let mut fade = v.fade.lock().unwrap();
             if let Some(f) = fade.as_mut() {
