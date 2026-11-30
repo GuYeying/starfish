@@ -106,6 +106,16 @@ impl WindowInner {
         match *self {}
     }
 
+    /// Corner radius — no-op (place-holder arm, never constructed).
+    /// 圆角半径——空实现（占位变体，永不被构造）。
+    pub(crate) fn set_corner_radius(&self, _radius: u32) {
+        match *self {}
+    }
+
+    pub(crate) fn corner_radius(&self) -> u32 {
+        match *self {}
+    }
+
     pub(crate) fn is_borderless(&self) -> bool {
         match *self {}
     }

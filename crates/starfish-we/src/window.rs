@@ -281,6 +281,35 @@ impl Window {
         self.inner.is_borderless()
     }
 
+    /// Sets the window corner radius in physical pixels (0 = square).
+    /// 设置窗口圆角半径（物理像素；0 = 直角）。
+    ///
+    /// Cross-platform slot: platforms without a window-level rounding
+    /// primitive implement it as a no-op (call is harmless, readback stays 0).
+    /// 跨平台口子：没有"窗口级圆角"原语的平台实现为空（调用无副作用，
+    /// 读回恒 0）。
+    ///
+    /// - Windows: turns off DWM's default top-level rounding
+    ///   (`DWMWA_WINDOW_CORNER_PREFERENCE = DONOTROUND`) and, for `radius > 0`,
+    ///   clips the window with a rounded region (`SetWindowRgn`). The region is
+    ///   rebuilt automatically on resize, so callers do not re-apply it. Edges
+    ///   are hard-clipped (no anti-aliasing): DWM's own rounding only offers
+    ///   three presets and no radius parameter.
+    ///   Windows：先关掉 DWM 对顶层窗口的默认圆角，`radius > 0` 时再用
+    ///   `SetWindowRgn` 的圆角矩形裁剪；尺寸变化时区域会自动按新矩形重建，
+    ///   调用方不必重设。边缘是硬裁剪（无抗锯齿），因为 DWM 原生圆角只有
+    ///   三档、不带半径参数。
+    pub fn set_corner_radius(&self, radius: u32) {
+        self.inner.set_corner_radius(radius)
+    }
+
+    /// The corner radius currently applied to this window (physical pixels;
+    /// 0 = square or unsupported platform).
+    /// 窗口当前圆角半径（物理像素；0 = 直角或平台不支持）。
+    pub fn corner_radius(&self) -> u32 {
+        self.inner.corner_radius()
+    }
+
     /// Grabs / releases the mouse (confined to the client area).
     /// 抓取 / 释放鼠标（限定在客户区内）。
     pub fn set_mouse_grabbed(&self, grabbed: bool) {
@@ -365,6 +394,14 @@ impl Window {
     ///   `setActivationPolicy(.accessory/.regular)`（app 整体隐藏/恢复
     ///   Dock 图标——macOS 无 per-window 任务栏概念）；Linux = 站桩
     ///   （Wayland 标准协议不控制任务栏）；web/mobile = Err 垫底。
+    ///
+    /// Corner policy on Windows: turning it on forces square corners (same as
+    /// [`Self::set_corner_radius`]`(0)`) — a tool window already only has a
+    /// slim caption plus a close button, and DWM rounding on top of that looks
+    /// noisy; turning it off hands the corner preference back to DWM.
+    /// Windows 的圆角策略：开启本开关默认**方角**（等价
+    /// [`Self::set_corner_radius`]`(0)`）——工具窗只剩细标题栏 + 关闭按钮，
+    /// 再叠 DWM 圆角观感很乱；关闭时把圆角偏好交还 DWM。
     #[cfg(feature = "skip-taskbar")]
     pub fn set_skip_taskbar(&self, enable: bool) -> Result<(), WindowError> {
         self.inner.set_skip_taskbar(enable)

@@ -441,6 +441,20 @@ impl WindowInner {
         });
     }
 
+    /// Corner radius in physical pixels — **no-op for now**.
+    /// 圆角半径（物理像素）——**当前为空实现**。
+    ///
+    /// macOS 的落地路径已勘明、只是没实机验证，留作接入位：
+    /// `window.contentView` → `setWantsLayer:YES` → `layer.cornerRadius =
+    /// radius / backingScaleFactor` → `layer.masksToBounds = YES`（无边框
+    /// 窗口下即整窗圆角；带标题栏的窗口只圆客户区）。AppKit 默认就给
+    /// 标准窗做圆角，所以"不支持"对绝大多数场景也不是缺口。
+    pub(crate) fn set_corner_radius(&self, _radius: u32) {}
+
+    pub(crate) fn corner_radius(&self) -> u32 {
+        0
+    }
+
     pub(crate) fn is_borderless(&self) -> bool {
         !self.window.styleMask().contains(NSWindowStyleMask::Titled)
     }

@@ -180,7 +180,7 @@ pub async fn set_mode_ex(size: (u32, u32), flags: u32) -> Result<(), RenderConte
     }
     let window: &'static Window = Box::leak(Box::new(
         Window::builder()
-            .title("starfish pygame")
+            .title("pygamest")
             .size(size)
             .flags(wf)
             .build()
@@ -424,7 +424,7 @@ pub async fn create_window(size: (u32, u32), flags: u32) -> Result<&'static Wind
         }
     }
     let window = Window::builder()
-        .title("starfish pygame")
+        .title("no title")
         .size(size)
         .flags(wf)
         .build()?;
@@ -602,6 +602,21 @@ pub fn set_skip_taskbar(enable: bool) -> Result<(), String> {
 #[cfg(feature = "skip-taskbar")]
 pub fn get_skip_taskbar() -> bool {
     with_window(|w| w.is_skip_taskbar()).unwrap_or(false)
+}
+
+/// 窗口圆角半径（物理像素；0 = 直角）。跨平台口子：不支持的平台是空
+/// 实现（调用不报错、读回 0）。Windows 真实现——先关掉 Win11 对顶层窗
+/// 的 DWM 默认圆角，再按半径挂 `SetWindowRgn` 圆角矩形裁剪；区域按调用
+/// 时尺寸凝固（引擎在 WM_SIZE 里自动按新矩形重建，调用方不必重设），边缘是硬裁剪（无抗锯齿）。
+/// 注意 `set_skip_taskbar(True)` 默认把圆角清零（工具窗叠圆角观感差），
+/// 要圆角就在它之后再调本函数。
+pub fn set_corner_radius(radius: u32) {
+    with_window(|w| w.set_corner_radius(radius));
+}
+
+/// 窗口当前圆角半径（物理像素；stub 平台恒 0）
+pub fn get_corner_radius() -> u32 {
+    with_window(|w| w.corner_radius()).unwrap_or(0)
 }
 
 /// 安装（或替换）系统托盘图标（桌宠形态配套：RGBA 图标 + 悬停提示 +

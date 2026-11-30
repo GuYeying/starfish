@@ -232,6 +232,13 @@ impl WindowInner {
         true
     }
     pub(crate) fn set_borderless(&self, _borderless: bool) {}
+    /// Corner radius — no-op: the app surface is full-screen; the OS owns
+    /// screen corners (display cutouts / rounded panels).
+    /// 圆角半径——空实现：应用表面全屏，圆角归系统（屏幕圆角/挖孔）。
+    pub(crate) fn set_corner_radius(&self, _radius: u32) {}
+    pub(crate) fn corner_radius(&self) -> u32 {
+        0
+    }
     pub(crate) fn is_borderless(&self) -> bool {
         true
     }

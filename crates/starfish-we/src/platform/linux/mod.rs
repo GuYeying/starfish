@@ -716,6 +716,19 @@ impl WindowInner {
             }));
     }
 
+    /// Corner radius in physical pixels — **no-op**.
+    /// 圆角半径（物理像素）——**空实现**。
+    ///
+    /// Wayland 没有"窗口级圆角"协议：外形归合成器，客户端最多用
+    /// `wl_surface.set_opaque_region` 声明区域，圆角要么靠合成器
+    /// （部分桌面做圆角特效）要么自绘到透明表面上。X11 后端可用
+    /// `XShapeCombineRectangles` 近似，但本库已弃 X11。
+    pub(crate) fn set_corner_radius(&self, _radius: u32) {}
+
+    pub(crate) fn corner_radius(&self) -> u32 {
+        0
+    }
+
     pub(crate) fn is_borderless(&self) -> bool {
         self.lock_core().state.borderless
     }

@@ -271,6 +271,14 @@ impl WindowInner {
 
     pub(crate) fn set_borderless(&self, _borderless: bool) {}
 
+    /// Corner radius — no-op: iOS 应用视图铺满屏幕，圆角由设备外形
+    /// （屏幕圆角）与系统决定，`layer.cornerRadius` 只作用于自绘视图。
+    /// Corner radius — no-op on iOS: the device silhouette owns the corners.
+    pub(crate) fn set_corner_radius(&self, _radius: u32) {}
+    pub(crate) fn corner_radius(&self) -> u32 {
+        0
+    }
+
     pub(crate) fn is_borderless(&self) -> bool {
         true
     }

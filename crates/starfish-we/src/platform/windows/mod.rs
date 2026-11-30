@@ -113,6 +113,9 @@ struct WndState {
     /// Window opacity (1.0 = opaque; <1.0 requires `WS_EX_LAYERED`).
     /// 窗口不透明度（1.0 = 全不透明；<1.0 需 WS_EX_LAYERED）。
     opacity: f32,
+    /// Corner radius in physical pixels (0 = square).
+    /// 圆角半径（物理像素；0 = 直角）。
+    corner_radius: u32,
 }
 
 impl WindowInner {
@@ -491,20 +494,27 @@ impl WindowInner {
                         | wm::SWP_FRAMECHANGED,
                 );
             }
-            // Win11 corner consistency (user-tested feedback): TOOLWINDOW
-            // windows are excluded from DWM auto-rounding — force ROUND
-            // so the desktop-pet window keeps system aesthetics. Restore
-            // DEFAULT on disable (let DWM decide again).
-            // Win11 圆角一致性（用户实测反馈）：TOOLWINDOW 会被 DWM 排除
-            // 在自动圆角外——显式 ROUND 让桌宠窗口保持系统审美；关闭时
-            // 恢复默认（交还 DWM 判定）。
-            let pref: u32 = if enable { 2 } else { 0 }; // DWMWCP_ROUND / DEFAULT
-            dwm::DwmSetWindowAttribute(
-                self.hwnd,
-                dwm::DWMWA_WINDOW_CORNER_PREFERENCE as u32,
-                &pref as *const u32 as *const core::ffi::c_void,
-                4,
-            );
+            // Corner policy (2026-11-30 用户实测反馈改判)：
+            //  - 开 skip_taskbar 时**默认方角**（radius = 0）——工具窗本来
+            //    就只有小标题栏 + 关闭按钮，再叠 DWM 圆角视觉很乱；需要
+            //    圆角的开发者自己再调 set_corner_radius(px)。
+            //  - 关 skip_taskbar 时恢复 DEFAULT（交还 DWM 判定）并清裁剪区。
+            // Corner policy: enabling the tool-window form defaults to
+            // square; the developer opts into rounding via
+            // `set_corner_radius`. Disabling restores DWM's own decision.
+            if enable {
+                self.set_corner_radius(0);
+            } else {
+                (*self.state).corner_radius = 0;
+                gdi::SetWindowRgn(self.hwnd, ptr::null_mut(), 1);
+                let pref: dwm::DWM_WINDOW_CORNER_PREFERENCE = dwm::DWMWCP_DEFAULT;
+                dwm::DwmSetWindowAttribute(
+                    self.hwnd,
+                    dwm::DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                    &pref as *const _ as *const core::ffi::c_void,
+                    mem::size_of::<dwm::DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+                );
+            }
         }
         Ok(())
     }
@@ -738,6 +748,35 @@ impl WindowInner {
         unsafe { (*self.state).opacity }
     }
 
+    /// Corner radius in physical pixels (0 = square).
+    /// 圆角半径（物理像素；0 = 直角）。
+    ///
+    /// 两步走：
+    /// 1. `DWMWA_WINDOW_CORNER_PREFERENCE = DONOTROUND`——Win11 会对所有
+    ///    顶层窗口做"默认圆角"，不显式关掉的话直角根本出不来；DWM 原生
+    ///    圆角只有三档（default/round/roundsmall），给不了任意半径。
+    /// 2. `radius > 0` 时再挂 `SetWindowRgn` 圆角矩形裁剪（任意半径，代价
+    ///    是硬边无抗锯齿）。区域按建区时的矩形凝固，但 `WM_SIZE` 里会自动
+    ///    按新矩形重建，所以窗口缩放后不需要调用方操心。
+    pub(crate) fn set_corner_radius(&self, radius: u32) {
+        unsafe {
+            (*self.state).corner_radius = radius;
+            let pref: dwm::DWM_WINDOW_CORNER_PREFERENCE = dwm::DWMWCP_DONOTROUND;
+            dwm::DwmSetWindowAttribute(
+                self.hwnd,
+                dwm::DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                &pref as *const _ as *const core::ffi::c_void,
+                mem::size_of::<dwm::DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+            );
+        }
+        apply_corner_region(self.hwnd, radius);
+    }
+
+    pub(crate) fn corner_radius(&self) -> u32 {
+        // SAFETY: state is valid for the window's lifetime. / state 在窗口存活期内有效。
+        unsafe { (*self.state).corner_radius }
+    }
+
     /// DPI scale factor (follows the current monitor under Per-Monitor V2
     /// awareness).
     /// DPI 缩放比（Per-Monitor V2 感知下跟随所在显示器）。
@@ -853,6 +892,7 @@ impl WindowInner {
                 cursor_visible: true,
                 mouse_grabbed: false,
                 opacity: 1.0,
+                corner_radius: 0,
             }));
 
             // Client size → outer frame size, so the client area exactly
@@ -1025,6 +1065,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         // 尺寸缓存始终维护（仅 window、无事件时 size() 也要正确）。
         if msg == wm::WM_SIZE {
             cache_size(state, wparam, lparam);
+            // SetWindowRgn's region is frozen at the size it was built with, so
+            // a resize would clip the window back to the old rectangle. Rebuild
+            // it from the new rect (skip while minimized — the rect is bogus).
+            // 圆角裁剪区按创建时尺寸凝固——变尺寸后不重挂就会被裁回旧矩形；
+            // 这里按新矩形重建（最小化时矩形无意义，跳过）。
+            if state.corner_radius > 0 && wparam as u32 != wm::SIZE_MINIMIZED {
+                apply_corner_region(hwnd, state.corner_radius);
+            }
         }
 
         // Event translation: Some = handled, return the result to the
@@ -1092,6 +1140,38 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 /// Extracts the client size from `WM_SIZE`'s lParam into the cache (not
 /// updated while minimized).
 /// 从 `WM_SIZE` 的 lParam 提取客户区尺寸写入缓存（最小化时不更新）。
+/// Clips the window to a rounded rectangle of `radius` physical pixels
+/// (0 = clear the region, back to the plain rectangle).
+/// 按 `radius`（物理像素）把窗口裁成圆角矩形；0 = 清掉区域、回到普通矩形。
+///
+/// Called on set and on every `WM_SIZE` (a region is frozen at the rect it
+/// was built from, so it must be rebuilt after the window changes size).
+/// 设置时调用，`WM_SIZE` 时也调用（区域按建区时的矩形凝固，尺寸变了必须重建）。
+fn apply_corner_region(hwnd: HWND, radius: u32) {
+    // SAFETY: hwnd 有效；SetWindowRgn 成功后区域句柄归系统所有（不可再删）。
+    unsafe {
+        if radius == 0 {
+            // 清裁剪区 = 恢复整窗矩形
+            gdi::SetWindowRgn(hwnd, ptr::null_mut(), 1);
+            return;
+        }
+        let mut rc: RECT = mem::zeroed();
+        wm::GetWindowRect(hwnd, &mut rc);
+        let w = rc.right - rc.left;
+        let h = rc.bottom - rc.top;
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        // 圆角直径：夹到短边以内，避免 d 超过矩形导致区域无效
+        let d = (radius.min((w.min(h) / 2) as u32) as i32) * 2;
+        // 宽高 +1：右/下边界含在区域内，避免最后一列像素被裁掉
+        let rgn = gdi::CreateRoundRectRgn(0, 0, w + 1, h + 1, d, d);
+        if !rgn.is_null() {
+            gdi::SetWindowRgn(hwnd, rgn, 1);
+        }
+    }
+}
+
 fn cache_size(state: &mut WndState, wparam: WPARAM, lparam: LPARAM) {
     let width = (lparam & 0xFFFF) as u16 as u32;
     let height = ((lparam >> 16) & 0xFFFF) as u16 as u32;

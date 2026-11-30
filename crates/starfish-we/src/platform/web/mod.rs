@@ -344,6 +344,16 @@ impl WindowInner {
         // 浏览器窗口无装饰概念：no-op
     }
 
+    /// Corner radius — no-op: CSS `border-radius` on the canvas is a page
+    /// style decision, not a window capability.
+    /// 圆角半径——空实现：canvas 的 `border-radius` 属于页面样式，不是
+    /// 窗口能力。
+    pub(crate) fn set_corner_radius(&self, _radius: u32) {}
+
+    pub(crate) fn corner_radius(&self) -> u32 {
+        0
+    }
+
     pub(crate) fn is_borderless(&self) -> bool {
         false
     }
