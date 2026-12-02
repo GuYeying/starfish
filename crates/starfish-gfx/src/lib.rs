@@ -38,15 +38,27 @@
 //! resouce.write_index_buffer(&mesh, geometry.index_bytes());
 //! ```
 //!
+//! 一次性上传、多次绘制走 [`VertexBuf`]（几何 + 拓扑/剔除/深度/混合一起
+//! 驻留显存，每帧零拷贝）：
+//!
+//! ```ignore
+//! let buf = gfx::VertexBuf::from_shape(&resouce, &gfx::prim::circle(50.0, 48));
+//! let opts = buf.options(1);
+//! let pipeline = gfx::shape_pipeline(&resouce, &camera_bind, buf.mesh(), opts);
+//! buf.draw(&mut pass, &pipeline, &camera_bind);
+//! ```
+//!
 //! 相机 uniform 契约：group0 binding0 = 64 字节 MVP（列主序），由开发者计算写入；
 //! 2D/3D 的差异只是相机矩阵——顶点统一 pos3（2D 传 z=0）。
 
+pub mod buf;
 pub mod geometry;
 pub mod pipeline;
 pub mod prim;
 
 mod vertex;
 
+pub use buf::VertexBuf;
 pub use geometry::Geometry;
 pub use prim::{Cull, Shape, Topology};
 pub use pipeline::{

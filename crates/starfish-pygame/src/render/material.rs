@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use starfish_render::bind_group::bind_group::BindGroup;
 use starfish_render::mesh::mesh::Mesh;
-use starfish_render::pipeline::{CullMode, DepthMode, RenderPipeline};
+use starfish_render::pipeline::{BlendMode, CullMode, DepthMode, RenderPipeline};
 use starfish_render::render_resource_access::RenderResourceAccess;
 use starfish_render::shader_module::shader_module::ShaderModule;
 use wgpu::{BlendComponent, BlendFactor, BlendOperation, BlendState, ColorTargetState, ColorWrites, PrimitiveTopology};
@@ -88,6 +88,22 @@ impl SpriteBlend {
             other => Err(format!(
                 "blend 未识别：{other:?}（alpha/blend、opaque/none/noblend、premultiplied、additive、multiply）"
             )),
+        }
+    }
+
+    /// starfish-render 侧的等价混合档（gfx 管线走这个——同一语义两套枚举）
+    ///
+    /// `Premultiplied` 在 [`BlendMode`] 里没有具名档，落 `Custom`；
+    /// 两个枚举的状态值逐位一致，仅表达层不同。
+    pub(crate) fn to_blend_mode(self) -> BlendMode {
+        match self {
+            SpriteBlend::Alpha => BlendMode::Alpha,
+            SpriteBlend::NoBlend => BlendMode::None,
+            SpriteBlend::Additive => BlendMode::Additive,
+            SpriteBlend::Multiply => BlendMode::Multiply,
+            SpriteBlend::Premultiplied => {
+                BlendMode::Custom(BlendState::PREMULTIPLIED_ALPHA_BLENDING)
+            }
         }
     }
 }

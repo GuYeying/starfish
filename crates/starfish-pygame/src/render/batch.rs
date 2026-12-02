@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use glam::Mat4;
 use starfish_gfx::geometry::Geometry;
+use starfish_gfx::VertexBuf;
 use starfish_render::bind_group::bind_group::BindGroup;
 use starfish_render::render_pass::attachments::{ColorAttachment, DepthAttachment};
 use starfish_render::render_pass::render_pass::RenderPass;
@@ -28,7 +29,7 @@ use wgpu::util::DeviceExt;
 
 use super::texture::Texture;
 use super::material::{DrawState, SpriteBlend};
-use starfish_render::pipeline::CullMode;
+use starfish_render::pipeline::{BlendMode, CullMode, DepthMode};
 use super::Gpu;
 
 /// 图元几何的拓扑归类（base [`Geometry`] 不携带拓扑，由调用方声明）
@@ -171,6 +172,20 @@ pub enum BatchTopology {
     Lines,
 }
 
+/// gfx 几何段：GPU 侧驻留的完整图元（顶点缓冲一次性上传，绘制零拷贝）
+///
+/// 段序恒在填充流 / 线流之后（三流不保 push 序——与既有两流同一取舍，
+/// 见 [`Batch`] 文档）。`buf` 自带拓扑/剔除/深度/混合；本结构的
+/// `depth` / `blend` 是段级覆盖（`draw_batch` 的 kwargs），`None` = 用
+/// buf 自身的值。
+pub(crate) struct GeoItem {
+    pub buf: Arc<VertexBuf>,
+    pub mvp: Option<Mat4>,
+    pub depth: Option<bool>,
+    pub blend: Option<SpriteBlend>,
+    pub wireframe: bool,
+}
+
 /// 顶点批处理（pygame 词汇 draw::* 的执行体；base 风格公开面——
 /// 契约 §六 标注 pub(crate)，因验收探针在 examples/ 独立 crate 需要
 /// 公开面，P3 draw::* 仍在其上包 pygame 词汇，见 changelog 批次六）
@@ -183,6 +198,8 @@ pub enum BatchTopology {
 pub struct Batch {
     tris: Stream,
     lines: Stream,
+    /// gfx 几何段（GPU 侧驻留；encode 尾部按序直绘，不经顶点展开）
+    geos: Vec<GeoItem>,
     cur_mvp: Option<Mat4>,
     /// 段级深度覆盖（sticky；None = 跟随通道深度——3D 场景里
     /// gfxdraw.set_depth(f, False) 让调试线恒压最前）
@@ -201,6 +218,7 @@ impl Batch {
         Self {
             tris: Stream::new(),
             lines: Stream::new(),
+            geos: Vec::new(),
             cur_mvp: None,
             cur_depth: None,
             cur_wireframe: false,
@@ -254,7 +272,7 @@ impl Batch {
 
     /// 是否无待提交绘制
     pub fn is_empty(&self) -> bool {
-        self.tris.is_empty() && self.lines.is_empty()
+        self.tris.is_empty() && self.lines.is_empty() && self.geos.is_empty()
     }
 
     /// 清空（present/flush 后由目标调用；**状态不清**——跨 pack 的绘制
@@ -262,6 +280,7 @@ impl Batch {
     pub fn clear(&mut self) {
         self.tris.clear();
         self.lines.clear();
+        self.geos.clear();
     }
 
     /// draw 消费收口：one-shot 状态复位（线框/色——物体级零泄漏）。
@@ -623,9 +642,29 @@ impl Batch {
         // 不调 end_draw——变换/色仍为会话态（与旧 push 语义一致）
     }
 
+    /// gfx 几何直入（GPU 侧驻留图元——顶点零展开、多次绘制零拷贝）
+    ///
+    /// `blend` = 段级覆盖（`None` 用 buf 自身档位）；深度取会话态
+    /// （[`Self::set_depth`]），`None` 时回落 buf 的 `depth`。
+    /// 段序恒在填充/线流之后——三流的次序取舍见 [`Batch`] 文档。
+    pub fn push_vertex_buf(
+        &mut self,
+        buf: Arc<VertexBuf>,
+        blend: Option<SpriteBlend>,
+        wireframe: bool,
+    ) {
+        self.geos.push(GeoItem {
+            buf,
+            mvp: self.cur_mvp,
+            depth: self.cur_depth,
+            blend,
+            wireframe,
+        });
+    }
+
     /// 待提交 quad 数（诊断用；图元按 3 顶点折算）
     pub fn len(&self) -> usize {
-        (self.tris.vertices.len() + self.lines.vertices.len()) / 6
+        (self.tris.vertices.len() + self.lines.vertices.len()) / 6 + self.geos.len()
     }
 
     /// 首个顶点位置（测试观察绘制顺序用；空批 = None）
@@ -731,6 +770,11 @@ pub(crate) fn encode(batch: &Batch, ctx: &mut EncodeCtx) -> Option<wgpu::Command
     if !batch.lines.is_empty() {
         draw_stream(&mut pass, &batch.lines, true, ctx);
     }
+    // gfx 几何段（GPU 侧驻留图元）：第三顺位——不同流不保 push 序，
+    // 与既有「三角流 → 线流」同一取舍。管线走 gfx 的变体缓存。
+    for item in &batch.geos {
+        draw_geo(&mut pass, item, ctx);
+    }
     pass.end();
     // 帧内死纹理孤儿条目就地摘除（2026-11-08 泄漏三段）：encode 内
     // ensure_bind_view 的插入在本函数发生——Drop 入队的待摘键在此统一
@@ -738,6 +782,48 @@ pub(crate) fn encode(batch: &Batch, ctx: &mut EncodeCtx) -> Option<wgpu::Command
     // 引用全部 bind group，摘除不影响本帧呈现）。
     ctx.gpu.drain_unbinds();
     Some(encoder.finish())
+}
+
+/// gfx 几何段直绘：GPU 侧 mesh + gfx 的 `shape_pipeline`
+///
+/// 相机 bind 用段级 [`seg_cam_bind`]（group0 binding0 = 64B MVP），与
+/// `shape.wgsl` 的布局声明逐位一致——gfx 管线直接吃，无需另建 bind。
+fn draw_geo(pass: &mut RenderPass, item: &GeoItem, ctx: &EncodeCtx) {
+    // MRT（双输出）只有 sprite 管线支持——几何段跳过（罕见场景挂账）
+    if ctx.colors.len() > 1 {
+        return;
+    }
+    let buf = &item.buf;
+    // 相机：段级覆盖优先，否则 Auto 兜底；统一左乘呈现拟合（同 sprite 段）
+    let mvp = match &item.mvp {
+        Some(custom) => ctx.fit * *custom,
+        None => ctx.fit * ctx.camera.mvp,
+    };
+    let cam = seg_cam_bind(ctx.gpu, &mvp);
+    let mut opts = buf.options(ctx.samples);
+    if let Some(b) = item.blend {
+        opts.blend = b.to_blend_mode();
+    }
+    // 深度三件对齐 pass 的附件在场性（wgpu 严格校验：管线声明与附件格式
+    // 必须一致）——
+    //   无附件            → Disabled（管线不声明深度目标）
+    //   有附件 + 段级 false → Always（占位不参与，恒压最前）
+    //   有附件 + 段级 true/None → Standard（跟随通道 = 3D 默认开深度）
+    opts.depth = match (ctx.depth.is_some(), item.depth) {
+        (false, _) => DepthMode::Disabled,
+        (true, Some(false)) => DepthMode::Always,
+        (true, Some(true) | None) => DepthMode::Standard,
+    };
+    let pipeline = starfish_gfx::shape_pipeline(&ctx.gpu.access, &cam, buf.mesh(), opts);
+    if item.wireframe && buf.topology == starfish_gfx::Topology::Triangles {
+        // 线框走独立 LineList 管线（顶点布局相同，仅拓扑不同）
+        let mut wopts = opts;
+        wopts.topology = wgpu::PrimitiveTopology::LineList;
+        let wpipeline = starfish_gfx::shape_pipeline(&ctx.gpu.access, &cam, buf.mesh(), wopts);
+        buf.draw_wire(pass, &ctx.gpu.access, &wpipeline, &cam);
+    } else {
+        buf.draw(pass, &pipeline, &cam);
+    }
 }
 
 fn draw_stream(pass: &mut RenderPass, stream: &Stream, lines: bool, ctx: &EncodeCtx) {

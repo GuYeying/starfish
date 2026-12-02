@@ -17,7 +17,7 @@ use wgpu::{BufferUsages, PrimitiveTopology};
 
 use starfish_render::bind_group::bind_group::BindGroup;
 use starfish_render::mesh::mesh::Mesh;
-use starfish_render::pipeline::{BlendMode, CullMode, RenderPipeline};
+use starfish_render::pipeline::{BlendMode, CullMode, DepthMode, RenderPipeline};
 use starfish_render::render_resource_access::RenderResourceAccess;
 use starfish_render::shader_module::shader_module::ShaderModule;
 
@@ -56,14 +56,24 @@ pub fn shape_mesh(access: &RenderResourceAccess, geometry: &Geometry) -> Mesh {
 #[derive(Clone, Copy, Debug)]
 pub struct PipelineOptions {
     pub topology: PrimitiveTopology,
-    pub depth: bool,
+    /// 深度模式：
+    ///
+    /// * [`DepthMode::Disabled`]（2D 缺省）——管线不声明深度目标，只能进
+    ///   **无深度附件**的 pass；
+    /// * [`DepthMode::Always`]——深度附件在场但不参与（compare=Always、
+    ///   不写），2D 图元进 3D 场景 pass 的正确形态；
+    /// * [`DepthMode::Standard`]（3D 缺省）——正常深度测试。
+    ///
+    /// 选错档会被 wgpu 校验拒（附件格式不匹配）——pass 有没有深度附件
+    /// 由调用方按目标声明。
+    pub depth: DepthMode,
     pub sample_count: u32,
     pub blend: BlendMode,
     pub cull: CullMode,
 }
 
 impl PipelineOptions {
-    fn base(topology: PrimitiveTopology, depth: bool, sample_count: u32) -> Self {
+    fn base(topology: PrimitiveTopology, depth: DepthMode, sample_count: u32) -> Self {
         Self {
             topology,
             depth,
@@ -74,24 +84,38 @@ impl PipelineOptions {
         }
     }
 
-    /// 2D 三角填充：像素正交、无深度、alpha、不剔除
+    /// 2D 三角填充：像素正交、不声明深度、alpha、不剔除
     pub fn fill_2d(sample_count: u32) -> Self {
-        Self::base(PrimitiveTopology::TriangleList, false, sample_count)
+        Self::base(
+            PrimitiveTopology::TriangleList,
+            DepthMode::Disabled,
+            sample_count,
+        )
     }
 
-    /// 3D 三角填充：世界坐标、开深度、alpha、不剔除
+    /// 3D 三角填充：世界坐标、标准深度、alpha、不剔除
     pub fn fill_3d(sample_count: u32) -> Self {
-        Self::base(PrimitiveTopology::TriangleList, true, sample_count)
+        Self::base(
+            PrimitiveTopology::TriangleList,
+            DepthMode::Standard,
+            sample_count,
+        )
     }
 
-    /// 2D 线段：LineList 1px
+    /// 2D 线段：LineList 1px、不声明深度
     pub fn lines_2d(sample_count: u32) -> Self {
-        Self::base(PrimitiveTopology::LineList, false, sample_count)
+        Self::base(PrimitiveTopology::LineList, DepthMode::Disabled, sample_count)
     }
 
-    /// 3D 线段：LineList 1px，深度开启
+    /// 3D 线段：LineList 1px、标准深度
     pub fn lines_3d(sample_count: u32) -> Self {
-        Self::base(PrimitiveTopology::LineList, true, sample_count)
+        Self::base(PrimitiveTopology::LineList, DepthMode::Standard, sample_count)
+    }
+
+    /// 改深度模式（2D 图元进带深度附件的 pass 用 [`DepthMode::Always`]）
+    pub fn with_depth_mode(mut self, depth: DepthMode) -> Self {
+        self.depth = depth;
+        self
     }
 
     /// 改混合档（Alpha 缺省；NoBlend / Additive / Multiply / Custom）
@@ -113,7 +137,7 @@ struct VariantKey {
     format: wgpu::TextureFormat,
     /// 0 = TriangleList，1 = LineList
     topology: u8,
-    depth: bool,
+    depth: DepthMode,
     sample_count: u32,
     blend: BlendMode,
     cull: CullMode,
@@ -152,13 +176,14 @@ pub fn shape_pipeline(
         return hit;
     }
     // 未命中才建 shader + 管线（键含全部状态，label 仅首次生效）
+    // 统一 2D 基底（cull/blend/拓扑都被下面覆盖）再按档设深度三件：
+    // Disabled = 无深度目标；Always = 有目标但不测不写；Standard = 正常测试
     let shader = shader(access);
-    let builder = if opts.depth {
-        access.render_pipeline_builder_3d(&shader)
-    } else {
-        access.render_pipeline_builder_2d(&shader)
-    };
-    let pipeline = builder
+    let writes_depth = matches!(opts.depth, DepthMode::Standard | DepthMode::Reverse);
+    let pipeline = access
+        .render_pipeline_builder_2d(&shader)
+        .depth_mode(opts.depth)
+        .depth_write(writes_depth)
         .topology(opts.topology)
         .blend(opts.blend)
         .cull(opts.cull)

@@ -226,6 +226,20 @@ pub trait DrawTarget {
     /// Screen 实现内含首帧自动 begin）
     fn with_batch(&self, f: impl FnOnce(&mut Batch));
 
+    /// gfx 几何直入（GPU 侧驻留图元：顶点零展开、每帧零拷贝）
+    ///
+    /// 走 gfx 的 `shape.wgsl` 管线（[`starfish_gfx::shape_pipeline`]），
+    /// 相机 = 会话 `cur_mvp` 段；`blend` / `wireframe` 为段级覆盖
+    /// （`None` = 用 buf 自身的混合档）。段序恒在填充流 / 线流之后。
+    fn push_vertex_buf(
+        &self,
+        buf: Arc<starfish_gfx::VertexBuf>,
+        blend: Option<SpriteBlend>,
+        wireframe: bool,
+    ) {
+        self.with_batch(|b| b.push_vertex_buf(buf, blend, wireframe));
+    }
+
     /// 会话相机切换（渲染统一 draw 面——per-draw 相机段；默认转发 batch。
     /// 域分层 v3：收 GameCamera 唯一类型）
     fn set_camera(&self, camera: &GameCamera) {

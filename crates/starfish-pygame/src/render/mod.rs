@@ -164,12 +164,29 @@ pub(crate) fn gpu() -> Arc<Gpu> {
 /// 外接渲染器创建期所需的 GPU 句柄快照（**接口核心 = 通用能力**：
 /// 任何自持管线的直绘消费者——UI 库、物理调试线等——的初始化依赖；
 /// 全程只暴露 wgpu / starfish-render 公共类型，依赖单向红线的接口面）
+///
+/// 裸 device / queue **不公开字段**（不可 clone 走、不可存进第三方结构），
+/// 只按需借出：绝大多数的资源创建走 [`Self::access`] 的能力方法，
+/// 仅第三方库（egui-wgpu 的 `Renderer::new`）签名要求 `&wgpu::Device`
+/// 时才用 [`Self::raw_device`]。
 pub struct GpuInfo {
-    pub device: Arc<wgpu::Device>,
-    pub queue: Arc<wgpu::Queue>,
     pub access: Arc<RenderResourceAccess>,
     /// 离屏目标 access（Rgba8Unorm；见 [`Gpu::offscreen_access`]）
     pub offscreen_access: Arc<RenderResourceAccess>,
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
+}
+
+impl GpuInfo {
+    /// 裸设备借出（仅第三方库签名强制要求时使用；资源创建优先走 `access`）
+    pub fn raw_device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
+    /// 裸队列借出（即时写入等 `queue.write_*` 场景）
+    pub fn raw_queue(&self) -> &wgpu::Queue {
+        &self.queue
+    }
 }
 
 /// GPU 句柄快照（[`Screen::new`] 建立槽之后可用；未建立 = `None`——
