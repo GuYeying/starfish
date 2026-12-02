@@ -34,7 +34,7 @@ use starfish_we::Window;
 use crate::{Color, IRect};
 
 use super::batch::{encode, Batch, BatchTopology, EncodeCtx, GeometryKind, SpriteVertex};
-use super::material::SpriteBlend;
+use super::material::{DrawState, SpriteBlend};
 use starfish_render::pipeline::CullMode;
 use crate::camera::Camera as GameCamera;
 use super::texture::Texture;
@@ -149,6 +149,73 @@ pub trait DrawTarget {
                 color,
                 Some(&src.texture),
             );
+        });
+    }
+    /// 布局画面（`gfxdraw.draw_surface` 的数值核心——绑定层只做参数转换）
+    ///
+    /// 布局三选一：`transform` = 全权矩阵（施加于中心锚局部 quad）/
+    /// `dst_rect` = SDL 式拉伸 `[x,y,w,h]`（目标逻辑像素，左下角起点）/
+    /// 两者皆 None = 中心锚原尺寸直绘。`src_rect` 是**归一化 UV 子块**
+    /// `[u0,v0,u1,v1]`（None = 整张）。
+    ///
+    /// 着色 = 源面 [`blit_tint`](Surface::blit_tint) × `tint`（RGBA 0..1）
+    /// × `alpha`（0..255，仅乘 A 通道）。互斥（transform × dst_rect）与
+    /// 取值范围校验属错误消息面，留在绑定层。源自动 flush。
+    fn draw_surface_layout(
+        &self,
+        src: &Surface,
+        transform: Option<Mat4>,
+        src_rect: Option<[f32; 4]>,
+        dst_rect: Option<[f32; 4]>,
+        tint: Option<[f32; 4]>,
+        alpha: Option<f32>,
+        state: DrawState,
+    ) {
+        src.flush();
+        let (sw, sh) = src.size32();
+        let (hw, hh) = (sw * 0.5, sh * 0.5);
+        let mut color = src.blit_tint();
+        if let Some(t) = tint {
+            color = [
+                color[0] * t[0],
+                color[1] * t[1],
+                color[2] * t[2],
+                color[3] * t[3],
+            ];
+        }
+        if let Some(a) = alpha {
+            color[3] *= a / 255.0;
+        }
+        let uv = src_rect.unwrap_or([0.0, 0.0, 1.0, 1.0]);
+        let uvs = [
+            [uv[0], uv[1]],
+            [uv[2], uv[1]],
+            [uv[2], uv[3]],
+            [uv[0], uv[3]],
+        ];
+        let corners: [[f32; 3]; 4] = match (transform, dst_rect) {
+            (Some(m), _) => {
+                let c = |x: f32, y: f32| {
+                    let p = m.transform_point3(Vec3::new(x, y, 0.0));
+                    [p.x, p.y, p.z]
+                };
+                [c(-hw, -hh), c(hw, -hh), c(hw, hh), c(-hw, hh)]
+            }
+            (_, Some(d)) => [
+                [d[0], d[1], 0.0],
+                [d[0] + d[2], d[1], 0.0],
+                [d[0] + d[2], d[1] + d[3], 0.0],
+                [d[0], d[1] + d[3], 0.0],
+            ],
+            _ => [
+                [-hw, -hh, 0.0],
+                [hw, -hh, 0.0],
+                [hw, hh, 0.0],
+                [-hw, hh, 0.0],
+            ],
+        };
+        self.with_batch(|b| {
+            b.push_quad_corners_3d_state(corners, uvs, color, Some(&src.texture), state, false);
         });
     }
     /// 任意带贴图三角网格（通用 draw 面——外部动画运行时适配层
