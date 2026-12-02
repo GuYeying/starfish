@@ -32,6 +32,7 @@
 //! 取用——pygame 签名不带 GPU 参数的依托。
 
 pub mod batch;
+pub mod gfxdraw;
 pub mod material;
 pub mod session;
 pub mod target;

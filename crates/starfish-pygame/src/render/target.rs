@@ -298,6 +298,8 @@ pub trait DrawTarget {
     /// 走 gfx 的 `shape.wgsl` 管线（[`starfish_gfx::shape_pipeline`]），
     /// 相机 = 会话 `cur_mvp` 段；`blend` / `wireframe` 为段级覆盖
     /// （`None` = 用 buf 自身的混合档）。段序恒在填充流 / 线流之后。
+    /// 本方法只负责入段——管线选取、深度三态、线框变体全在
+    /// [`render::gfxdraw`](super::gfxdraw)（与 Python `pygame.gfxdraw` 对应）。
     fn push_vertex_buf(
         &self,
         buf: Arc<starfish_gfx::VertexBuf>,

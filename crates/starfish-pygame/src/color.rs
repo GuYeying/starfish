@@ -464,7 +464,7 @@ impl std::hash::Hash for Color {
 }
 
 // ==================== 契约适配：Into<Color> 转换家族 ====================
-// 契约 API（fill/draw::*/set_at）统一收 `impl Into<Color>`：
+// 契约 API（fill/图元绘制/set_at）统一收 `impl Into<Color>`：
 // 数组/元组/u32 字面量即颜色。默认 alpha=255（无 alpha 形式）。
 
 impl From<[u8; 3]> for Color {

@@ -29,7 +29,8 @@ use wgpu::util::DeviceExt;
 
 use super::texture::Texture;
 use super::material::{DrawState, SpriteBlend};
-use starfish_render::pipeline::{BlendMode, CullMode, DepthMode};
+use super::gfxdraw::GeoItem;
+use starfish_render::pipeline::{BlendMode, CullMode};
 use super::Gpu;
 
 /// 图元几何的拓扑归类（base [`Geometry`] 不携带拓扑，由调用方声明）
@@ -172,28 +173,17 @@ pub enum BatchTopology {
     Lines,
 }
 
-/// gfx 几何段：GPU 侧驻留的完整图元（顶点缓冲一次性上传，绘制零拷贝）
-///
-/// 段序恒在填充流 / 线流之后（三流不保 push 序——与既有两流同一取舍，
-/// 见 [`Batch`] 文档）。`buf` 自带拓扑/剔除/深度/混合；本结构的
-/// `depth` / `blend` 是段级覆盖（`draw_batch` 的 kwargs），`None` = 用
-/// buf 自身的值。
-pub(crate) struct GeoItem {
-    pub buf: Arc<VertexBuf>,
-    pub mvp: Option<Mat4>,
-    pub depth: Option<bool>,
-    pub blend: Option<SpriteBlend>,
-    pub wireframe: bool,
-}
-
-/// 顶点批处理（pygame 词汇 draw::* 的执行体；base 风格公开面——
+/// 顶点批处理（pygame 图元词汇的执行体；base 风格公开面——
 /// 契约 §六 标注 pub(crate)，因验收探针在 examples/ 独立 crate 需要
-/// 公开面，P3 draw::* 仍在其上包 pygame 词汇，见 changelog 批次六）
+/// 公开面，P3 图元 API 仍在其上包 pygame 词汇，见 changelog 批次六）
 ///
 /// **绘制状态机（渲染统一 draw 面）**：`set_mvp` 为会话级状态（Batch
 /// 挂在目标上，状态跨 push 持续；会话开始由 RenderPass 重置）——后续
 /// 全部 push 按 `cur_mvp`（段边界）分组。会话 model 变换已删除
-/// （2026-11-28——set_transform 退役，per-call transform= py 侧烘焙）。
+/// （2026-11-28——set_transform 退役，per-call transform= 侧烘焙）。
+///
+/// 三条承载：填充流（三角）、线流（线段）、**几何段**（GPU 驻留图元，
+/// 只有 gfxdraw 用——实现见 [`gfxdraw`](super::gfxdraw)）。
 #[derive(Default)]
 pub struct Batch {
     tris: Stream,
@@ -603,7 +593,7 @@ impl Batch {
     /// 与 draw 函数族的 one-shot 分立）。
     ///
     /// points = 扁平 f32 `[x,y,z × N]`；indices = 索引（空切片 = 逐 3
-    /// 一切三角 / 逐 2 一切线段）；topo 由会话状态传入（draw_test
+    /// 一切三角 / 逐 2 一切线段）；topo 由会话状态传入（gfxdraw_test
     /// push 用例的断言通道）。
     pub fn push_stream(
         &mut self,
@@ -713,7 +703,7 @@ pub(crate) fn scissor_from(clip: crate::IRect, size: (u32, u32)) -> Option<[u32;
 /// 段相机 bind（一次性 uniform + bind——段数 = 纹理 × 相机组合，量小；
 /// 与 "每 pack 一次性 buffer" 同款防覆盖定约，按段复制使各段命令引用
 /// 各自独立数据）
-fn seg_cam_bind(gpu: &Gpu, mvp: &Mat4) -> BindGroup {
+pub(crate) fn seg_cam_bind(gpu: &Gpu, mvp: &Mat4) -> BindGroup {
     let cam_buf = Arc::new(gpu.device.create_buffer_init(
         &wgpu::util::BufferInitDescriptor {
             label: Some("pygame_camera_mvp_seg"),
@@ -771,10 +761,9 @@ pub(crate) fn encode(batch: &Batch, ctx: &mut EncodeCtx) -> Option<wgpu::Command
         draw_stream(&mut pass, &batch.lines, true, ctx);
     }
     // gfx 几何段（GPU 侧驻留图元）：第三顺位——不同流不保 push 序，
-    // 与既有「三角流 → 线流」同一取舍。管线走 gfx 的变体缓存。
-    for item in &batch.geos {
-        draw_geo(&mut pass, item, ctx);
-    }
+    // 与既有「三角流 → 线流」同一取舍。管线走 gfx 的变体缓存；
+    // 实现见 [`super::gfxdraw`]（只服务 gfxdraw 的一条管线族）。
+    crate::render::gfxdraw::encode_geos(&mut pass, &batch.geos, ctx);
     pass.end();
     // 帧内死纹理孤儿条目就地摘除（2026-11-08 泄漏三段）：encode 内
     // ensure_bind_view 的插入在本函数发生——Drop 入队的待摘键在此统一
@@ -784,48 +773,9 @@ pub(crate) fn encode(batch: &Batch, ctx: &mut EncodeCtx) -> Option<wgpu::Command
     Some(encoder.finish())
 }
 
-/// gfx 几何段直绘：GPU 侧 mesh + gfx 的 `shape_pipeline`
-///
-/// 相机 bind 用段级 [`seg_cam_bind`]（group0 binding0 = 64B MVP），与
-/// `shape.wgsl` 的布局声明逐位一致——gfx 管线直接吃，无需另建 bind。
-fn draw_geo(pass: &mut RenderPass, item: &GeoItem, ctx: &EncodeCtx) {
-    // MRT（双输出）只有 sprite 管线支持——几何段跳过（罕见场景挂账）
-    if ctx.colors.len() > 1 {
-        return;
-    }
-    let buf = &item.buf;
-    // 相机：段级覆盖优先，否则 Auto 兜底；统一左乘呈现拟合（同 sprite 段）
-    let mvp = match &item.mvp {
-        Some(custom) => ctx.fit * *custom,
-        None => ctx.fit * ctx.camera.mvp,
-    };
-    let cam = seg_cam_bind(ctx.gpu, &mvp);
-    let mut opts = buf.options(ctx.samples);
-    if let Some(b) = item.blend {
-        opts.blend = b.to_blend_mode();
-    }
-    // 深度三件对齐 pass 的附件在场性（wgpu 严格校验：管线声明与附件格式
-    // 必须一致）——
-    //   无附件            → Disabled（管线不声明深度目标）
-    //   有附件 + 段级 false → Always（占位不参与，恒压最前）
-    //   有附件 + 段级 true/None → Standard（跟随通道 = 3D 默认开深度）
-    opts.depth = match (ctx.depth.is_some(), item.depth) {
-        (false, _) => DepthMode::Disabled,
-        (true, Some(false)) => DepthMode::Always,
-        (true, Some(true) | None) => DepthMode::Standard,
-    };
-    let pipeline = starfish_gfx::shape_pipeline(&ctx.gpu.access, &cam, buf.mesh(), opts);
-    if item.wireframe && buf.topology == starfish_gfx::Topology::Triangles {
-        // 线框走独立 LineList 管线（顶点布局相同，仅拓扑不同；线不打光）
-        let mut wopts = opts;
-        wopts.topology = wgpu::PrimitiveTopology::LineList;
-        wopts.shading = starfish_gfx::Shading::None;
-        let wpipeline = starfish_gfx::shape_pipeline(&ctx.gpu.access, &cam, buf.mesh(), wopts);
-        buf.draw_wire(pass, &ctx.gpu.access, &wpipeline, &cam);
-    } else {
-        buf.draw(pass, &pipeline, &cam);
-    }
-}
+/// gfx 几何段直绘已移至 [`super::gfxdraw`]——那一节只服务 gfxdraw 的
+/// 形状管线族（深度三态 / 线框 LineList 变体），与 sprite 段无交集。
+
 
 fn draw_stream(pass: &mut RenderPass, stream: &Stream, lines: bool, ctx: &EncodeCtx) {
     // 逐段管线变体选择（2026-11-27 per-call blend/cull 参数化——段级

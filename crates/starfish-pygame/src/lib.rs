@@ -8,7 +8,10 @@
 //! P2 已落地：[`render`] 底座（Texture/Screen/Surface/DrawTarget/Batch/
 //! Camera/Material）+ [`font`]（资源制备路线）。
 //! P3 已落地：[`display`] / [`event`] / [`key`] / [`mouse`] / [`time`] /
-//! [`draw`] / [`version`] API 面（pygame hello = `examples/pygame_hello.rs`）。
+//! [`version`] API 面（pygame hello = `examples/pygame_hello.rs`）。
+//! 图元走 [`render`] 的批量通道（`gfxdraw` 词汇；本层不再单独提供
+//! `draw::*`——它当年是 `pygame.draw` 的对应物，Python 侧已由 gfxdraw
+//! 取代，2026-12-02 退役）。
 //! P4 已落地：[`image`]（load/load_from_bytes → Surface；save = v2 回读）。
 //! P5 提前：[`transform`]（flip/scale/rotate/rotozoom，GPU 采样实现）；
 //! 会话/深度/MRT 见 [`render`]（ADR-5 v1.2）。
@@ -21,7 +24,6 @@ pub const COLORS_JSON: &str = include_str!("../data/colors.json");
 pub mod color;
 pub mod dialog;
 pub mod display;
-pub mod draw;
 pub mod font;
 pub mod event;
 pub mod gamepad;
