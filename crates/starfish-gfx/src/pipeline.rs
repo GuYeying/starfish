@@ -5,6 +5,8 @@
 //! 顶点可自建（[`ShapeVertex`] + `mesh_builder`）、着色器可替换（[`SHAPE_WGSL`]）、
 //! 管线可用 `render_pipeline_builder_2d/3d` 自装配。
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use wgpu::{BufferUsages, PrimitiveTopology};
@@ -17,6 +19,24 @@ use starfish_render::shader_module::shader_module::ShaderModule;
 
 use super::ShapeVertex;
 use super::geometry::Geometry;
+
+/// 管线变体键（与 pygame::render 的 SpriteMaterial 同款策略：
+/// 颜色格式 × 拓扑 × 深度 × 采样数——惰性创建、进程内复用）
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct VariantKey {
+    format: wgpu::TextureFormat,
+    /// 0 = TriangleList，1 = LineList
+    topology: u8,
+    depth: bool,
+    sample_count: u32,
+}
+
+thread_local! {
+    /// 变体缓存。只服务 [`ShapeVertex`] 布局的 mesh——自建布局请直接用
+    /// `render_pipeline_builder_2d/3d` 自装配。
+    static VARIANTS: RefCell<HashMap<VariantKey, Arc<RenderPipeline>>> =
+        RefCell::new(HashMap::new());
+}
 
 /// 形状着色器源码（内嵌；填充与线段两管线共用）
 pub const SHAPE_WGSL: &str = include_str!("shape.wgsl");
@@ -95,16 +115,32 @@ pub(crate) fn build(
     sample_count: u32,
     label: &str,
 ) -> Arc<RenderPipeline> {
+    let key = VariantKey {
+        format: access.color_format(),
+        topology: if topology == PrimitiveTopology::LineList {
+            1
+        } else {
+            0
+        },
+        depth,
+        sample_count: sample_count.max(1),
+    };
+    if let Some(hit) = VARIANTS.with(|c| c.borrow().get(&key).cloned()) {
+        return hit;
+    }
+    // 未命中才建 shader + 管线（键已含全部管线状态，label 仅首次生效）
     let shader = shader(access);
     let builder = if depth {
         access.render_pipeline_builder_3d(&shader)
     } else {
         access.render_pipeline_builder_2d(&shader)
     };
-    builder
+    let pipeline = builder
         .topology(topology)
         .blend(BlendMode::Alpha)
         .cull(CullMode::None)
-        .sample_count(sample_count.max(1))
-        .build(&[camera_bind], mesh, Some(label))
+        .sample_count(key.sample_count)
+        .build(&[camera_bind], mesh, Some(label));
+    VARIANTS.with(|c| c.borrow_mut().insert(key, pipeline.clone()));
+    pipeline
 }

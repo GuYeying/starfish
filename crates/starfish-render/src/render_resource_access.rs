@@ -54,8 +54,17 @@ impl RenderResourceAccess {
 
 
 
-    pub fn update_uniform_buffer(&self,buffer:&mut UniformBuffer){
-        buffer.upload(&self.queue);
+    /// 默认颜色格式（管线变体按格式分套——交换链与离屏格式不同的键）
+    pub fn color_format(&self) -> TextureFormat {
+        self.default_color_format
+    }
+
+    /// 默认深度格式
+    pub fn depth_format(&self) -> TextureFormat {
+        self.default_depth_format
+    }
+
+    pub fn update_uniform_buffer(&self,buffer:&mut UniformBuffer){        buffer.upload(&self.queue);
     }
 
     pub fn update_storage_buffer(&self,buffer:&mut StorageBuffer){

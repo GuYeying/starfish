@@ -33,6 +33,7 @@ impl Geometry {
                 let p = m * Vec4::new(v.pos[0], v.pos[1], v.pos[2], 1.0);
                 ShapeVertex {
                     pos: [p.x, p.y, p.z],
+                    uv: v.uv,
                     color: v.color,
                 }
             })
