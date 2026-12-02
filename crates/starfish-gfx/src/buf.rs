@@ -33,7 +33,7 @@ use starfish_render::render_pass::render_pass::RenderPass;
 use starfish_render::render_resource_access::RenderResourceAccess;
 
 use super::geometry::Geometry;
-use super::pipeline::{shape_mesh, PipelineOptions};
+use super::pipeline::{shape_mesh, PipelineOptions, Shading};
 use super::prim::{Cull, Shape, Topology};
 
 /// 几何的 GPU 侧驻留（顶点 + 索引 + 图元状态）
@@ -140,6 +140,13 @@ impl VertexBuf {
             cull: match self.cull {
                 Cull::None => CullMode::None,
                 Cull::Back => CullMode::Back,
+            },
+            // 只有「真 3D 填充」走面法线明暗：线没有面；2D 图元朝向恒定，
+            // 打光只会整体乘个常数、把用户给的颜色改掉，所以留纯色。
+            shading: if self.depth && self.topology == Topology::Triangles {
+                Shading::Flat
+            } else {
+                Shading::None
             },
         }
     }

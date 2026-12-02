@@ -5,8 +5,8 @@
 //! 顶点可自建（[`ShapeVertex`] + `mesh_builder`）、着色器可替换（[`SHAPE_WGSL`]）、
 //! 管线可用 `render_pipeline_builder_2d/3d` 自装配。
 //!
-//! 管线状态走 [`PipelineOptions`]：拓扑 / 深度 / 采样数 / 混合 / 剔除
-//! 五件一起决定变体，按「颜色格式 × 这五件」惰性缓存——同帧反复建
+//! 管线状态走 [`PipelineOptions`]：拓扑 / 深度 / 采样数 / 混合 / 剔除 /
+//! 面着色六件一起决定变体，按「颜色格式 × 这六件」惰性缓存——同帧反复建
 //! 只命中一次真实创建。
 
 use std::cell::RefCell;
@@ -52,7 +52,18 @@ pub fn shape_mesh(access: &RenderResourceAccess, geometry: &Geometry) -> Mesh {
     }
 }
 
-/// 管线状态五件（不复用 pygame 的 DrawState——gfx 不依赖 pygame）
+/// 面着色档（选片元入口；顶点布局与数据都不变）
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Shading {
+    /// 纯色直出——`color` 就是最终像素色（2D 与线段的缺省）
+    None,
+    /// 面法线明暗——按三角朝向给固定主光的兰伯特亮度（3D 填充缺省）。
+    /// 顶点不带法线，法线由片元在 NDC 上差分求得，因此是 **flat**：
+    /// 每个三角一色阶，棱边自然显形。
+    Flat,
+}
+
+/// 管线状态六件（不复用 pygame 的 DrawState——gfx 不依赖 pygame）
 #[derive(Clone, Copy, Debug)]
 pub struct PipelineOptions {
     pub topology: PrimitiveTopology,
@@ -70,6 +81,8 @@ pub struct PipelineOptions {
     pub sample_count: u32,
     pub blend: BlendMode,
     pub cull: CullMode,
+    /// 面着色（2D 与线段缺省 [`Shading::None`]，3D 填充缺省 [`Shading::Flat`]）
+    pub shading: Shading,
 }
 
 impl PipelineOptions {
@@ -78,13 +91,14 @@ impl PipelineOptions {
             topology,
             depth,
             sample_count: sample_count.max(1),
-            // 缺省 = 2D 的直觉值：alpha 混合、不剔除
+            // 缺省 = 2D 的直觉值：alpha 混合、不剔除、纯色
             blend: BlendMode::Alpha,
             cull: CullMode::None,
+            shading: Shading::None,
         }
     }
 
-    /// 2D 三角填充：像素正交、不声明深度、alpha、不剔除
+    /// 2D 三角填充：像素正交、不声明深度、alpha、不剔除、纯色
     pub fn fill_2d(sample_count: u32) -> Self {
         Self::base(
             PrimitiveTopology::TriangleList,
@@ -93,13 +107,15 @@ impl PipelineOptions {
         )
     }
 
-    /// 3D 三角填充：世界坐标、标准深度、alpha、不剔除
+    /// 3D 三角填充：世界坐标、标准深度、alpha、不剔除、面法线明暗
     pub fn fill_3d(sample_count: u32) -> Self {
-        Self::base(
+        let mut opts = Self::base(
             PrimitiveTopology::TriangleList,
             DepthMode::Standard,
             sample_count,
-        )
+        );
+        opts.shading = Shading::Flat;
+        opts
     }
 
     /// 2D 线段：LineList 1px、不声明深度
@@ -129,9 +145,15 @@ impl PipelineOptions {
         self.cull = cull;
         self
     }
+
+    /// 改面着色（[`Shading::Flat`] 开明暗，[`Shading::None`] 纯色）
+    pub fn with_shading(mut self, shading: Shading) -> Self {
+        self.shading = shading;
+        self
+    }
 }
 
-/// 管线变体键（颜色格式 × 拓扑 × 深度 × 采样数 × 混合 × 剔除）
+/// 管线变体键（颜色格式 × 拓扑 × 深度 × 采样数 × 混合 × 剔除 × 面着色）
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct VariantKey {
     format: wgpu::TextureFormat,
@@ -141,6 +163,7 @@ struct VariantKey {
     sample_count: u32,
     blend: BlendMode,
     cull: CullMode,
+    shading: Shading,
 }
 
 thread_local! {
@@ -171,6 +194,7 @@ pub fn shape_pipeline(
         sample_count: opts.sample_count.max(1),
         blend: opts.blend,
         cull: opts.cull,
+        shading: opts.shading,
     };
     if let Some(hit) = VARIANTS.with(|c| c.borrow().get(&key).cloned()) {
         return hit;
@@ -180,6 +204,10 @@ pub fn shape_pipeline(
     // Disabled = 无深度目标；Always = 有目标但不测不写；Standard = 正常测试
     let shader = shader(access);
     let writes_depth = matches!(opts.depth, DepthMode::Standard | DepthMode::Reverse);
+    let fragment_entry = match opts.shading {
+        Shading::None => "fs_main",
+        Shading::Flat => "fs_lit",
+    };
     let pipeline = access
         .render_pipeline_builder_2d(&shader)
         .depth_mode(opts.depth)
@@ -187,6 +215,7 @@ pub fn shape_pipeline(
         .topology(opts.topology)
         .blend(opts.blend)
         .cull(opts.cull)
+        .fragment_entry(fragment_entry.to_string())
         .sample_count(key.sample_count)
         .build(&[camera_bind], mesh, Some("gfx_shape"));
     VARIANTS.with(|c| c.borrow_mut().insert(key, pipeline.clone()));

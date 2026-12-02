@@ -63,7 +63,7 @@ pub use geometry::Geometry;
 pub use prim::{Cull, Shape, Topology};
 pub use pipeline::{
     fill_pipeline_2d, fill_pipeline_3d, line_pipeline_2d, line_pipeline_3d, shape_mesh,
-    shape_pipeline, shader, PipelineOptions, SHAPE_WGSL,
+    shape_pipeline, shader, PipelineOptions, Shading, SHAPE_WGSL,
 };
 pub use vertex::ShapeVertex;
 
