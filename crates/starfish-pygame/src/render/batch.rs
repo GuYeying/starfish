@@ -814,15 +814,6 @@ fn draw_geo(pass: &mut RenderPass, item: &GeoItem, ctx: &EncodeCtx) {
         (true, Some(false)) => DepthMode::Always,
         (true, Some(true) | None) => DepthMode::Standard,
     };
-    // 面着色跟**最终**深度走（不是 buf 的固有 depth 字段——那只是缺省，
-    // 段级覆盖不看它）：真 3D 三角填充才打光，2D/占位/线一律纯色
-    opts.shading = if matches!(opts.depth, DepthMode::Standard | DepthMode::Reverse)
-        && buf.topology == starfish_gfx::Topology::Triangles
-    {
-        starfish_gfx::Shading::Flat
-    } else {
-        starfish_gfx::Shading::None
-    };
     let pipeline = starfish_gfx::shape_pipeline(&ctx.gpu.access, &cam, buf.mesh(), opts);
     if item.wireframe && buf.topology == starfish_gfx::Topology::Triangles {
         // 线框走独立 LineList 管线（顶点布局相同，仅拓扑不同；线不打光）

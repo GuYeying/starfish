@@ -49,6 +49,8 @@ pub struct VertexBuf {
     pub cull: Cull,
     /// 是否参与深度测试（`false` = 恒压最前，3D 场景里的调试层）
     pub depth: bool,
+    /// 是否吃面法线光（3D 体 true、2D 与线 false；见 [`PipelineOptions::shading`]）
+    pub shaded: bool,
     /// 混合档
     pub blend: BlendMode,
     vertex_count: u32,
@@ -63,12 +65,14 @@ pub struct VertexBuf {
 }
 
 impl VertexBuf {
-    /// 从图元结果建（拓扑/剔除随 `Shape` 走）
+    /// 从图元结果建（拓扑/剔除/面着色随 `Shape` 走）
     pub fn from_shape(access: &RenderResourceAccess, shape: &Shape) -> Self {
-        Self::from_parts(access, &shape.geometry, shape.topology, shape.cull)
+        let mut buf = Self::from_parts(access, &shape.geometry, shape.topology, shape.cull);
+        buf.shaded = shape.shaded;
+        buf
     }
 
-    /// 从几何 + 显式拓扑/剔除建（自定义流的入口）
+    /// 从几何 + 显式拓扑/剔除建（自定义流的入口；不带面着色，要就自己开）
     pub fn from_parts(
         access: &RenderResourceAccess,
         geometry: &Geometry,
@@ -87,6 +91,7 @@ impl VertexBuf {
             topology,
             cull,
             depth: false,
+            shaded: false,
             blend: BlendMode::Alpha,
             vertex_count,
             index_count,
@@ -99,6 +104,12 @@ impl VertexBuf {
     /// 开/关深度测试（返回自身，链式）
     pub fn with_depth(mut self, depth: bool) -> Self {
         self.depth = depth;
+        self
+    }
+
+    /// 开/关面法线光（返回自身，链式；只对三角拓扑生效）
+    pub fn with_shaded(mut self, shaded: bool) -> Self {
+        self.shaded = shaded;
         self
     }
 
@@ -141,9 +152,9 @@ impl VertexBuf {
                 Cull::None => CullMode::None,
                 Cull::Back => CullMode::Back,
             },
-            // 只有「真 3D 填充」走面法线明暗：线没有面；2D 图元朝向恒定，
-            // 打光只会整体乘个常数、把用户给的颜色改掉，所以留纯色。
-            shading: if self.depth && self.topology == Topology::Triangles {
+            // 面着色由**图元自己声明**（不是按深度猜——主屏恒带深度附件，
+            // 按深度判会把 2D 也乘上光照、颜色变脏）。线没有面，恒不打光。
+            shading: if self.shaded && self.topology == Topology::Triangles {
                 Shading::Flat
             } else {
                 Shading::None

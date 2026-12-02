@@ -27,39 +27,54 @@ pub enum Cull {
     Back,
 }
 
-/// 图元生成结果：几何 + 拓扑 + 剔除，约定随数据走（调用方无需记忆）
+/// 图元生成结果：几何 + 拓扑 + 剔除 + 面着色，约定随数据走（调用方无需记忆）
 #[derive(Debug, Clone)]
 pub struct Shape {
     pub geometry: Geometry,
     pub topology: Topology,
     pub cull: Cull,
+    /// 画的时候是否吃面法线光（2D 平面恒 false——纯色语义；3D 体 true）
+    pub shaded: bool,
 }
 
 impl Shape {
-    /// 2D/开放面填充（三角拓扑，不剔除）
+    /// 2D 填充（三角拓扑，不剔除，**纯色**）
     fn filled(g: Geometry) -> Self {
         Self {
             geometry: g,
             topology: Topology::Triangles,
             cull: Cull::None,
+            shaded: false,
         }
     }
 
-    /// 线族（线段拓扑，不剔除）
+    /// 3D 单面板（三角拓扑，不剔除，打光——朝向决定亮度，双面可见）
+    fn sheet(g: Geometry) -> Self {
+        Self {
+            geometry: g,
+            topology: Topology::Triangles,
+            cull: Cull::None,
+            shaded: true,
+        }
+    }
+
+    /// 线族（线段拓扑，不剔除；线没有面，恒不打光）
     fn lines(g: Geometry) -> Self {
         Self {
             geometry: g,
             topology: Topology::Lines,
             cull: Cull::None,
+            shaded: false,
         }
     }
 
-    /// 闭实体填充（三角拓扑，背剔——绕序外向）
+    /// 闭实体填充（三角拓扑，背剔——绕序外向，打光）
     fn solid(g: Geometry) -> Self {
         Self {
             geometry: g,
             topology: Topology::Triangles,
             cull: Cull::Back,
+            shaded: true,
         }
     }
 }
@@ -177,7 +192,7 @@ pub fn sphere(radius: f32, segments_u: u32, segments_v: u32) -> Shape {
 
 /// 任意朝向平面片（center + right/up 基，尺寸沿基向量；不剔除）
 pub fn plane(center: Vec3, right: Vec3, up: Vec3, size: Vec2) -> Shape {
-    Shape::filled(shape3d::plane(center, right, up, size, WHITE))
+    Shape::sheet(shape3d::plane(center, right, up, size, WHITE))
 }
 
 /// 轴对齐盒（对角两点；背剔）
@@ -187,7 +202,7 @@ pub fn box3(min: Vec3, max: Vec3) -> Shape {
 
 /// 3D 多边形板（共面点列，Newell 法基三角化；不剔除）
 pub fn polygon3d(points: &[Vec3]) -> Shape {
-    Shape::filled(shape3d::polygon_3d(points, WHITE))
+    Shape::sheet(shape3d::polygon_3d(points, WHITE))
 }
 
 /// 圆柱（原点 = 柱高中点，沿 +y 挤出；背剔）
