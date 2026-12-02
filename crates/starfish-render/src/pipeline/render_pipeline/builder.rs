@@ -48,6 +48,10 @@ pub enum DepthMode {
     /// near=1
     /// far=0
     Reverse,
+    /// 恒通过（compare=Always、不写深度）——深度附件在场但不参与测试：
+    /// 3D 场景里调试线/描边"恒压最前"的通道（管线仍声明深度目标，
+    /// 与带深度附件的 pass 兼容）
+    Always,
 }
 
 
@@ -386,6 +390,9 @@ impl RenderPipelineBuilder {
             // 会话 fill→3D 层级正确
             DepthMode::Standard => Some(wgpu::CompareFunction::LessEqual),
             DepthMode::Reverse => Some(wgpu::CompareFunction::GreaterEqual),
+            // 恒通过：深度附件在场（管线兼容）但不测不写（配合
+            // depth_write(false)——恒压最前）
+            DepthMode::Always => Some(wgpu::CompareFunction::Always),
         };
         let depth_stencil = depth_compare.map(|compare| {
 

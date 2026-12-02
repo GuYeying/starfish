@@ -139,7 +139,7 @@ pub(crate) struct SpriteMaterial {
     /// 管线变体矩阵缓存（键 = 格式 × 采样 × 拓扑 × 深度 × **剔除 × 混合**
     /// ——状态由每次绘制的 [`DrawState`] 携带，变体按需编译；主线程契约）
     pipelines: RefCell<HashMap<
-        (wgpu::TextureFormat, u32, bool, bool, CullMode, SpriteBlend),
+        (wgpu::TextureFormat, u32, bool, Option<bool>, CullMode, SpriteBlend),
         Arc<RenderPipeline>,
     >>,
     /// MRT 管线缓存（键 = 双颜色格式 × 采样 × 拓扑；站桩：恒 alpha/无剔除）
@@ -167,8 +167,12 @@ impl SpriteMaterial {
         }
     }
 
-    /// 参数化变体（**显式混合 / 剔除**——每次绘制的 [`DrawState`] 直达；
-    /// 引擎内部 pass 恒 alpha/none，无全局状态可污染）
+    /// 参数化变体（**显式混合 / 剔除 / 深度策略**——每次绘制的
+    /// [`DrawState`] 直达；引擎内部 pass 恒 alpha/none，无全局状态可污染）
+    ///
+    /// `depth`：`None` = 不用深度（管线无深度目标，配无深度 pass）；
+    /// `Some(true)` = 标准测试 + 写；`Some(false)` = **恒通过 + 不写**
+    /// （深度目标在场但不参与——3D 场景里调试线恒压最前）。
     pub(crate) fn pipeline_with(
         &self,
         gpu: &Gpu,
@@ -176,7 +180,7 @@ impl SpriteMaterial {
         format: wgpu::TextureFormat,
         samples: u32,
         lines: bool,
-        depth: bool,
+        depth: Option<bool>,
         blend: SpriteBlend,
         cull: CullMode,
     ) -> Arc<RenderPipeline> {
@@ -200,12 +204,15 @@ impl SpriteMaterial {
             // 法线朝相机的三角被留、反向的被剔，才是"外向面 = 正面"。
             .front_face(wgpu::FrontFace::Ccw)
             .sample_count(samples.max(1));
-        let mut builder = if depth {
-            builder
+        let mut builder = match depth {
+            None => builder.depth_mode(DepthMode::Disabled),
+            Some(true) => builder
                 .depth_mode(DepthMode::Standard)
-                .depth_write(true)
-        } else {
-            builder
+                .depth_write(true),
+            // 恒通过：深度附件在场（管线与 pass 兼容）但不测不写
+            Some(false) => builder
+                .depth_mode(DepthMode::Always)
+                .depth_write(false),
         };
         // 色彩目标格式直指（ADR-3：交换链 / 离屏各自真实格式，不转译）；
         // 混合 = 本次绘制的显式状态（默认 alpha）

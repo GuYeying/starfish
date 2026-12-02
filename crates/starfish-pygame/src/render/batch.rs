@@ -76,6 +76,9 @@ pub(crate) struct Segment {
     /// draw_batch/draw_surface 的 blend/cull kwargs 落此，省全局状态）
     pub blend: SpriteBlend,
     pub cull: CullMode,
+    /// 段级深度覆盖（None = 跟随通道深度；Some(false) = 关深度测试
+    /// ——3D 场景里调试线恒压最前的通道）
+    pub depth: Option<bool>,
     pub start: u32,
     pub end: u32,
 }
@@ -106,6 +109,7 @@ impl Stream {
         mvp: Option<Mat4>,
         blend: SpriteBlend,
         cull: CullMode,
+        depth: Option<bool>,
         vs: impl IntoIterator<Item = SpriteVertex>,
     ) -> std::ops::Range<u32> {
         let vs: Vec<_> = vs.into_iter().collect();
@@ -118,7 +122,11 @@ impl Stream {
         let need_new = match (self.segments.last(), &key, &mvp) {
             (None, _, _) => true,
             (Some(last), k, m) => {
-                last.key != *k || last.mvp != *m || last.blend != blend || last.cull != cull
+                last.key != *k
+                    || last.mvp != *m
+                    || last.blend != blend
+                    || last.cull != cull
+                    || last.depth != depth
             }
         };
         let start = self.vertices.len() as u32;
@@ -131,6 +139,7 @@ impl Stream {
                 mvp,
                 blend,
                 cull,
+                depth,
                 start,
                 end,
             });
@@ -175,6 +184,9 @@ pub struct Batch {
     tris: Stream,
     lines: Stream,
     cur_mvp: Option<Mat4>,
+    /// 段级深度覆盖（sticky；None = 跟随通道深度——3D 场景里
+    /// gfxdraw.set_depth(f, False) 让调试线恒压最前）
+    cur_depth: Option<bool>,
     /// one-shot 线框模式（true = 下一次 draw 渲染为三角网格边线）
     pub cur_wireframe: bool,
     /// one-shot 绘制色（gfxdraw 图元用；默认紫色，draw 后重置）
@@ -190,6 +202,7 @@ impl Batch {
             tris: Stream::new(),
             lines: Stream::new(),
             cur_mvp: None,
+            cur_depth: None,
             cur_wireframe: false,
             cur_color: DEFAULT_DRAW_COLOR,
         }
@@ -211,6 +224,21 @@ impl Batch {
     /// 当前相机状态快照（fill 等"恒默认段"语义的保存/恢复口）
     pub fn mvp_snapshot(&self) -> Option<Mat4> {
         self.cur_mvp
+    }
+
+    /// 段级深度覆盖（sticky——后续 push 全带此覆盖；None = 回跟随通道）
+    ///
+    /// 3D 场景主屏深度恒开，线与网格同 pass 时会被网格挡住；`Some(false)`
+    /// 让段走"恒通过 + 不写"的深度变体（`DepthMode::Always` +
+    /// `depth_write(false)`）——深度附件仍在场（管线与 pass 兼容），但
+    /// 不参与测试 = 画在已着色画面之上，调试线恒压最前。
+    pub fn set_depth(&mut self, depth: Option<bool>) {
+        self.cur_depth = depth;
+    }
+
+    /// 当前深度覆盖快照
+    pub fn depth_snapshot(&self) -> Option<bool> {
+        self.cur_depth
     }
 
     /// one-shot 线框模式（下一次 draw 渲染为三角网格边线——呈现原始
@@ -278,6 +306,7 @@ impl Batch {
         wireframe: bool,
     ) -> std::ops::Range<u32> {
         let mvp = self.cur_mvp;
+        let depth = self.cur_depth;
         // 线框：三角形 → 三条边（6 顶点入线流）
         if wireframe && topo == BatchTopology::Triangles {
             let mut edges: Vec<SpriteVertex> = Vec::with_capacity(vertices.len() * 2);
@@ -288,11 +317,11 @@ impl Batch {
                     edges.push(tri[2]); edges.push(tri[0]);
                 }
             }
-            return self.lines.push(texture, mvp, state.blend, state.cull, edges);
+            return self.lines.push(texture, mvp, state.blend, state.cull, depth, edges);
         }
         match topo {
-            BatchTopology::Triangles => self.tris.push(texture, mvp, state.blend, state.cull, vertices.to_vec()),
-            BatchTopology::Lines => self.lines.push(texture, mvp, state.blend, state.cull, vertices.to_vec()),
+            BatchTopology::Triangles => self.tris.push(texture, mvp, state.blend, state.cull, depth, vertices.to_vec()),
+            BatchTopology::Lines => self.lines.push(texture, mvp, state.blend, state.cull, depth, vertices.to_vec()),
         }
     }
 
@@ -712,9 +741,11 @@ pub(crate) fn encode(batch: &Batch, ctx: &mut EncodeCtx) -> Option<wgpu::Command
 }
 
 fn draw_stream(pass: &mut RenderPass, stream: &Stream, lines: bool, ctx: &EncodeCtx) {
-    let depth = ctx.depth.is_some();
     // 逐段管线变体选择（2026-11-27 per-call blend/cull 参数化——段级
     // 记录驱动；变体按需编译缓存命中 = 切换零重建）
+    //
+    // 深度 = 段级覆盖优先（`set_depth(Some(false))` 走无深度管线——
+    // 3D 场景里调试线恒压最前），否则跟随通道深度（`ctx.depth`）。
     let seg_pipeline = |seg: &Segment, ctx: &EncodeCtx| -> Arc<starfish_render::pipeline::RenderPipeline> {
         // MRT 路径暂不参数化 blend/cull（罕见场景挂账）——恒全局态
         if ctx.colors.len() > 1 {
@@ -722,6 +753,13 @@ fn draw_stream(pass: &mut RenderPass, stream: &Stream, lines: bool, ctx: &Encode
                 .material
                 .pipeline_mrt(ctx.gpu, &ctx.camera.bind, &ctx.formats, ctx.samples, lines)
         } else {
+            // 深度策略：通道有深度时才谈得上覆盖；`seg.depth = Some(false)`
+            // 走"恒通过 + 不写"（深度附件在场但不参与 = 恒压最前）
+            let depth = match (ctx.depth.is_some(), seg.depth) {
+                (false, _) => None,
+                (true, Some(false)) => Some(false),
+                (true, _) => Some(true),
+            };
             ctx.gpu.material.pipeline_with(
                 ctx.gpu, &ctx.camera.bind, ctx.formats[0], ctx.samples, lines,
                 depth, seg.blend, seg.cull,

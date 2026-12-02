@@ -1062,7 +1062,7 @@ impl OverlayCtx {
                 format,
                 samples,
                 false,
-                false,
+                None,
                 SpriteBlend::Alpha,
                 CullMode::None,
             );
