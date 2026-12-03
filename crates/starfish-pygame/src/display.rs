@@ -423,9 +423,14 @@ pub async fn create_window(size: (u32, u32), flags: u32) -> Result<&'static Wind
             wf = wf.union(flag);
         }
     }
+    // 桌面 letterbox 复现钩子（`STARFISH_DESKTOP_LETTERBOX=宽x高`）：
+    // 物理钉为钩子值，逻辑仍归 set_mode 请求（`set_mode_blocking` 里
+    // 回填）——Android 窗口化形态在**首次** set_mode 即成立；此前只有
+    // apply_window_request 读钩子，首次建窗被漏掉（2026-12-03 实测）。
+    let phys = desktop_letterbox().unwrap_or(size);
     let window = Window::builder()
         .title("no title")
-        .size(size)
+        .size(phys)
         .flags(wf)
         .build()?;
     // 注册即泵入表（⚠️ 事件泵遍历 WINDOWS——漏注册 = 消息队列不排水
@@ -536,6 +541,13 @@ pub fn set_mode_blocking(
         create_screen(window, surface_settings, gpu_settings, transparent)
             .await
             .map_err(|e| format!("GPU 装配失败: {e}"))?;
+        // 桌面 letterbox 钩子：物理已由 create_window 钉为钩子值，
+        // Screen 的 logical 初值 = physical → 钉回 set_mode 请求
+        // （Android 窗口化同语义：逻辑归脚本、物理恒窗口实测）
+        #[cfg(not(target_os = "android"))]
+        if desktop_letterbox().is_some() && get_init() {
+            get_screen().set_logical_size(size.0.max(1), size.1.max(1));
+        }
         Ok(())
     })
 }
