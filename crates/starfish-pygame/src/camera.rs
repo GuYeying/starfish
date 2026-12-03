@@ -1,18 +1,20 @@
 //! pygamest Camera 类型——**显式传入，杜绝兜底**（域分层 v3：2026-11-19）。
 //!
-//! 单一职责：letterbox 数学只在 Camera 内部（`Fit::fit` 的唯一调用点
-//! 在渲染呈现侧）。投影（ortho/perspective）+ 视图 + letterbox 三合一
-//! 组装 MVP，同时承载坐标映射（逻辑 ↔ 物理）与裁剪区换算。
+//! 单一职责：投影（ortho/perspective）+ 视图组装 MVP（world → 画布
+//! NDC 域），同时承载坐标映射（逻辑 ↔ 物理）与裁剪区换算。画布 →
+//! 表面 letterbox **不在相机**（`Screen::present_fit` 独立现算）。
 //!
-//! 定约（2026-11-10 相机系统重构；2026-11-19 域分层 v3 升级）：
+//! 定约（2026-11-10 相机系统重构；2026-11-19 域分层 v3；2026-12-03
+//! letterbox 去重）：
 //! - **显式唯一**：Camera 是唯一相机类型（旧 render::camera::Camera /
-//!   CameraKind Auto2d/Auto3d 兜底已退役）——`set_camera` 一次设置
-//!   跨会话/resize/换画布缓存；未显式 = 无相机，呈现走 NDC 恒等
-//!   （[`Self::ndc`]）默认域。
-//! - **两段式**：相机恒为 world→画布基底（`mvp()` = fit_ndc ×
-//!   projection × view，构造入参 logical=画布意图）；画布→表面
-//!   letterbox 由 Screen::present_fit 独立现算，消费点统一组合。
-//! - **单一职责**：letterbox 数学只在 Camera 内部，target.rs 不再散布。
+//!   CameraKind Auto2d/Auto3d 兜底已退役）；未显式 = 无相机，呈现走
+//!   像素正交（[`Self::ndc`] 家族）默认域。
+//! - **两段式**：相机恒为 world→画布基底（`mvp()` = projection × view，
+//!   构造入参 logical=画布意图）；画布→表面 letterbox 由
+//!   `Screen::present_fit` 独立现算，消费点统一组合 `present_fit × mvp`。
+//!   ⚠️ 相机侧**不再**乘 fit_ndc——physical≠logical（Android 窗口化 /
+//!   桌面 letterbox 钩子）时两段同时施压 = 双重 letterbox（2026-12-03 实测）。
+//! - **单一职责**：letterbox 数学只在呈现侧（`Screen::canvas_letterbox`）。
 
 use glam::Mat4;
 use starfish_std::letterbox::Fit;
@@ -156,29 +158,13 @@ impl Camera {
         self.projection * self.view
     }
 
-    /// **letterbox 内聚 MVP**（唯一上传量）：NDC 域 letterbox 仿射 ×
-    /// projection × view。Auto2d 下与旧"正交(物理)×平移×缩放"逐位等价；
-    /// 3D 纵横比按逻辑画布。这是 pack 段级 MVP 的唯一来源。
+    /// **相机基底 MVP**：projection × view（world → 画布 NDC 域）。
+    /// letterbox 是**呈现段**的事（`Screen::present_fit` 按交换链面与
+    /// 逻辑画布现算），相机这一侧永不重复施加——否则 physical≠logical
+    /// （Android 窗口化 / desktop letterbox 钩子）时 present_fit 与相机
+    /// fit_ndc 会双重施压。
     pub fn mvp(&self) -> Mat4 {
-        self.fit_ndc() * self.raw_mvp()
-    }
-
-    /// NDC 域 letterbox 仿射（把整幅 NDC 收进画布子矩形）
-    pub(crate) fn fit_ndc(&self) -> Mat4 {
-        let (pw, ph) = (
-            self.physical_size.0.max(1) as f32,
-            self.physical_size.1.max(1) as f32,
-        );
-        let (lw, lh) = (
-            self.logical_size.0.max(1) as f32,
-            self.logical_size.1.max(1) as f32,
-        );
-        let sx = (lw * self.fit.scale as f32) / pw;
-        let sy = (lh * self.fit.scale as f32) / ph;
-        let bx = 2.0 * self.fit.offset_x as f32 / pw - 1.0 + sx;
-        let by = 1.0 - 2.0 * self.fit.offset_y as f32 / ph - sy;
-        glam::Mat4::from_translation(glam::Vec3::new(bx, by, 0.0))
-            * glam::Mat4::from_scale(glam::Vec3::new(sx, sy, 1.0))
+        self.raw_mvp()
     }
 
     // ── 坐标映射（唯一出口——target.rs 不再散布 Fit::fit）────────
