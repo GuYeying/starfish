@@ -69,11 +69,11 @@ impl SpriteVertex {
 /// 一个纹理段：同纹理 + 同相机的连续顶点区间（任一切换 = 段边界）
 ///
 /// `key/view = None` 即纯色段（白纹理，encode 时解析到 [`Gpu::white`]）；
-/// `mvp = None` 即 Auto 兜底段（encode 时按目标尺寸现算）。
+/// `mvp` 恒显式（per-push 传入——画布 NDC 域，encode 统一左乘 fit）。
 pub(crate) struct Segment {
     pub key: Option<usize>,
     pub view: Option<Arc<wgpu::TextureView>>,
-    pub mvp: Option<Mat4>,
+    pub mvp: Mat4,
     /// 段级混合/剔除（管线变体选择键——2026-11-27 per-call 参数化：
     /// draw_batch/draw_surface 的 blend/cull kwargs 落此，省全局状态）
     pub blend: SpriteBlend,
@@ -108,7 +108,7 @@ impl Stream {
     fn push(
         &mut self,
         texture: Option<&Texture>,
-        mvp: Option<Mat4>,
+        mvp: Mat4,
         blend: SpriteBlend,
         cull: CullMode,
         depth: Option<bool>,
@@ -121,11 +121,11 @@ impl Stream {
         }
 
         let key = texture.map(Texture::cache_key);
-        let need_new = match (self.segments.last(), &key, &mvp) {
-            (None, _, _) => true,
-            (Some(last), k, m) => {
-                last.key != *k
-                    || last.mvp != *m
+        let need_new = match self.segments.last() {
+            None => true,
+            Some(last) => {
+                last.key != key
+                    || last.mvp != mvp
                     || last.blend != blend
                     || last.cull != cull
                     || last.depth != depth
@@ -177,10 +177,10 @@ pub enum BatchTopology {
 /// 契约 §六 标注 pub(crate)，因验收探针在 examples/ 独立 crate 需要
 /// 公开面，P3 图元 API 仍在其上包 pygame 词汇，见 changelog 批次六）
 ///
-/// **绘制状态机（渲染统一 draw 面）**：`set_mvp` 为会话级状态（Batch
-/// 挂在目标上，状态跨 push 持续；会话开始由 RenderPass 重置）——后续
-/// 全部 push 按 `cur_mvp`（段边界）分组。会话 model 变换已删除
-/// （2026-11-28——set_transform 退役，per-call transform= 侧烘焙）。
+/// **绘制状态机（渲染统一 draw 面）**：相机已改为 per-push 参数
+/// （2026-12-03 退役会话级 `cur_mvp`——`draw_*(camera=…)` 全自包含，
+/// 与 `set_transform` 退役同款）。全部 push 按传入 mvp 值分组（同矩阵
+/// 连续推入 = 同一段）。
 ///
 /// 三条承载：填充流（三角）、线流（线段）、**几何段**（GPU 驻留图元，
 /// 只有 gfxdraw 用——实现见 [`gfxdraw`](super::gfxdraw)）。
@@ -190,7 +190,6 @@ pub struct Batch {
     lines: Stream,
     /// gfx 几何段（GPU 侧驻留；encode 尾部按序直绘，不经顶点展开）
     geos: Vec<GeoItem>,
-    cur_mvp: Option<Mat4>,
     /// 段级深度覆盖（sticky；None = 跟随通道深度——3D 场景里
     /// gfxdraw.set_depth(f, False) 让调试线恒压最前）
     cur_depth: Option<bool>,
@@ -209,30 +208,13 @@ impl Batch {
             tris: Stream::new(),
             lines: Stream::new(),
             geos: Vec::new(),
-            cur_mvp: None,
             cur_depth: None,
             cur_wireframe: false,
             cur_color: DEFAULT_DRAW_COLOR,
         }
     }
 
-    // ── 绘制状态机（per-draw 相机/变换）────────────────────────────
-
-    /// 会话级相机切换（后续 push 进新段；`None` = Auto 兜底——pack 时按
-    /// 目标尺寸现算）
-    pub fn set_mvp(&mut self, mvp: Option<Mat4>) {
-        self.cur_mvp = mvp;
-    }
-
-    /// 回 Auto 兜底相机
-    pub fn reset_mvp(&mut self) {
-        self.cur_mvp = None;
-    }
-
-    /// 当前相机状态快照（fill 等"恒默认段"语义的保存/恢复口）
-    pub fn mvp_snapshot(&self) -> Option<Mat4> {
-        self.cur_mvp
-    }
+    // ── 段级深度覆盖（相机已 per-push 参数化，见各 push 的 mvp 形参）──
 
     /// 段级深度覆盖（sticky——后续 push 全带此覆盖；None = 回跟随通道）
     ///
@@ -285,7 +267,7 @@ impl Batch {
     // quad/triangle/线段/几何 全部经此入流——上层只负责把图元展开成
     // 顶点组；纹理切段、相机切段、拓扑分仓、打包上屏由流统一处理。
 
-    /// 顶点组直入（基层接口；顶点按 `cur_mvp` 分段）。
+    /// 顶点组直入（基层接口；顶点按传入 `mvp` 分段）。
     ///
     /// - `topo`：Triangles = 每 **3** 顶点一三角（三角形列表管线）；
     ///   Lines = 每 **2** 顶点一线段。不对齐尾组会被管线丢弃——上层
@@ -300,9 +282,10 @@ impl Batch {
         topo: BatchTopology,
         texture: Option<&Texture>,
         vertices: &[SpriteVertex],
+        mvp: Mat4,
     ) -> std::ops::Range<u32> {
         let wireframe = self.cur_wireframe;
-        self.push_vertices_state(topo, texture, vertices, DrawState::default(), wireframe)
+        self.push_vertices_state(topo, texture, vertices, DrawState::default(), wireframe, mvp)
     }
 
     /// 显式状态的顶点入流（**段级记录**：混合/剔除随段走，提交不读全局）
@@ -313,8 +296,8 @@ impl Batch {
         vertices: &[SpriteVertex],
         state: DrawState,
         wireframe: bool,
+        mvp: Mat4,
     ) -> std::ops::Range<u32> {
-        let mvp = self.cur_mvp;
         let depth = self.cur_depth;
         // 线框：三角形 → 三条边（6 顶点入线流）
         if wireframe && topo == BatchTopology::Triangles {
@@ -345,8 +328,9 @@ impl Batch {
         h: f32,
         color: [f32; 4],
         texture: Option<&Texture>,
+        mvp: Mat4,
     ) {
-        self.push_quad_uv(x, y, w, h, [0.0, 0.0, 1.0, 1.0], color, texture);
+        self.push_quad_uv(x, y, w, h, [0.0, 0.0, 1.0, 1.0], color, texture, mvp);
     }
 
     /// 背景填充 quad（**远平面 z_view=-1.0**——深度会话语义 2026-11-12
@@ -368,6 +352,7 @@ impl Batch {
         w: f32,
         h: f32,
         color: [f32; 4],
+        mvp: Mat4,
     ) {
         let v = |px: f32, py: f32| SpriteVertex {
             pos: [px, py, -1.0],
@@ -386,6 +371,7 @@ impl Batch {
                 v(x1, y1),
                 v(x, y1),
             ],
+            mvp,
         );
     }
 
@@ -400,6 +386,7 @@ impl Batch {
         uv: [f32; 4],
         color: [f32; 4],
         texture: Option<&Texture>,
+        mvp: Mat4,
     ) {
         let v = |px: f32, py: f32, u: f32, t: f32| SpriteVertex {
             pos: [px, py, 0.0],
@@ -419,6 +406,7 @@ impl Batch {
                 v(x1, y1, u1, v1),
                 v(x, y1, u0, v1),
             ],
+            mvp,
         );
         self.end_draw();
     }
@@ -431,9 +419,10 @@ impl Batch {
         uvs: [[f32; 2]; 4],
         color: [f32; 4],
         texture: Option<&Texture>,
+        mvp: Mat4,
     ) {
         let corners3: [[f32; 3]; 4] = corners.map(|p| [p[0], p[1], 0.0]);
-        self.push_quad_corners_3d(corners3, uvs, color, texture);
+        self.push_quad_corners_3d(corners3, uvs, color, texture, mvp);
     }
 
     /// 任意四角 quad（**3D 形态**——角带 z；调用方自烘变换。角序
@@ -444,6 +433,7 @@ impl Batch {
         uvs: [[f32; 2]; 4],
         color: [f32; 4],
         texture: Option<&Texture>,
+        mvp: Mat4,
     ) {
         let wireframe = self.cur_wireframe;
         self.push_quad_corners_3d_state(
@@ -453,6 +443,7 @@ impl Batch {
             texture,
             DrawState::default(),
             wireframe,
+            mvp,
         );
     }
 
@@ -465,6 +456,7 @@ impl Batch {
         texture: Option<&Texture>,
         state: DrawState,
         wireframe: bool,
+        mvp: Mat4,
     ) {
         let v = |p: [f32; 3], t: [f32; 2]| SpriteVertex {
             pos: p, // 不在这里烘——push_vertices 统一 bake（双烘 = 矩阵平方 = 镜像抵消/旋转加倍 bug）
@@ -486,6 +478,7 @@ impl Batch {
             ],
             state,
             wireframe,
+            mvp,
         );
         self.end_draw();
     }
@@ -502,9 +495,10 @@ impl Batch {
         geometry: &Geometry,
         offset: [f32; 2],
         color: [f32; 4],
+        mvp: Mat4,
     ) {
         let wireframe = self.cur_wireframe;
-        self.expand_geometry(kind, geometry, offset, color, DrawState::default(), wireframe);
+        self.expand_geometry(kind, geometry, offset, color, DrawState::default(), wireframe, mvp);
         self.end_draw();
     }
 
@@ -519,6 +513,7 @@ impl Batch {
         color: [f32; 4],
         state: DrawState,
         wireframe: bool,
+        mvp: Mat4,
     ) {
         let v = |sv: &starfish_gfx::ShapeVertex| SpriteVertex {
             pos: [sv.pos[0] + offset[0], sv.pos[1] + offset[1], sv.pos[2]],
@@ -567,6 +562,7 @@ impl Batch {
                         ],
                         state,
                         wireframe,
+                        mvp,
                     );
                 }
             }
@@ -583,7 +579,7 @@ impl Batch {
                         .map(|&i| v(&geometry.vertices[i as usize]))
                         .collect()
                 };
-                self.push_vertices_state(BatchTopology::Lines, None, &verts, state, false);
+                self.push_vertices_state(BatchTopology::Lines, None, &verts, state, false, mvp);
             }
         }
     }
@@ -601,9 +597,10 @@ impl Batch {
         points: &[f32],
         indices: &[u16],
         color: [f32; 4],
+        mvp: Mat4,
     ) {
         let wireframe = self.cur_wireframe;
-        self.push_stream_state(topo, points, indices, color, DrawState::default(), wireframe);
+        self.push_stream_state(topo, points, indices, color, DrawState::default(), wireframe, mvp);
         // sticky：不调 end_draw——状态跨 push 持续
     }
 
@@ -616,6 +613,7 @@ impl Batch {
         color: [f32; 4],
         state: DrawState,
         wireframe: bool,
+        mvp: Mat4,
     ) {
         // pos 流 → ShapeVertex（死色占位——push_geometry 同款：色由调用
         // 参数统一烘焙）
@@ -628,7 +626,7 @@ impl Batch {
             BatchTopology::Triangles => GeometryKind::Filled,
             BatchTopology::Lines => GeometryKind::Line,
         };
-        self.expand_geometry(kind, &geometry, [0.0, 0.0], color, state, wireframe);
+        self.expand_geometry(kind, &geometry, [0.0, 0.0], color, state, wireframe, mvp);
         // 不调 end_draw——变换/色仍为会话态（与旧 push 语义一致）
     }
 
@@ -642,10 +640,11 @@ impl Batch {
         buf: Arc<VertexBuf>,
         blend: Option<SpriteBlend>,
         wireframe: bool,
+        mvp: Mat4,
     ) {
         self.geos.push(GeoItem {
             buf,
-            mvp: self.cur_mvp,
+            mvp,
             depth: self.cur_depth,
             blend,
             wireframe,
@@ -818,16 +817,11 @@ fn draw_stream(pass: &mut RenderPass, stream: &Stream, lines: bool, ctx: &Encode
     pass.set_vertex_buffer(0, &buf);
     let binds = ctx.gpu.binds.borrow();
     for seg in &stream.segments {
-        // 相机 bind 段级（渲染统一 draw 面）：None = Auto 兜底（pack 时
-        // 按目标尺寸现算的 ctx.camera.mvp）；Some = 会话 set_camera——
-        // 统一左乘呈现拟合收进画布子矩形（相机一律按逻辑画布构造，
-        // Android 窗口化下与 Auto 同一 letterbox；桌面/离屏 fit 恒等）
-        let mvp = match &seg.mvp {
-            Some(custom) => ctx.fit * *custom,
-            // 两段式统一（2026-11-18）：None 段相机 = 屏上相机
-            // （world→画布基底）——与 Some 段同款左乘呈现拟合
-            None => ctx.fit * ctx.camera.mvp,
-        };
+        // 相机 bind 段级（渲染统一 draw 面）：seg.mvp 恒显式（per-call
+        // camera 或像素正交，画布 NDC 域）——统一左乘呈现拟合收进画布
+        // 子矩形（相机一律按逻辑画布构造，Android 窗口化下同一 letterbox；
+        // 桌面/离屏 fit 恒等）
+        let mvp = ctx.fit * seg.mvp;
         // 逐段管线变体（2026-11-27 per-call blend/cull——段级记录驱动，
         // 变体按需编译缓存命中 = 切换零重建）
         let pipeline = seg_pipeline(seg, ctx);
@@ -930,7 +924,7 @@ mod batch_tests {
         );
         let expect = geo.vertices.len();
         let mut b = Batch::new();
-        b.push_geometry(GeometryKind::Line, &geo, [0.0, 0.0], WHITE);
+        b.push_geometry(GeometryKind::Line, &geo, [0.0, 0.0], WHITE, Mat4::IDENTITY);
         assert_eq!(b.lines.vertices.len(), expect);
         assert!(b.tris.is_empty());
     }
@@ -950,7 +944,7 @@ mod batch_tests {
             tri.indices.len() / 3
         };
         let mut b = Batch::new();
-        b.push_geometry(GeometryKind::Filled, &tri, [0.0, 0.0], WHITE);
+        b.push_geometry(GeometryKind::Filled, &tri, [0.0, 0.0], WHITE, Mat4::IDENTITY);
         assert_eq!(
             b.tris.vertices.len(),
             expect_tris * 6,
@@ -960,17 +954,20 @@ mod batch_tests {
 
     #[test]
     fn mvp_switch_splits_segment() {
-        // 相机切换 = 段边界（渲染统一 draw 面）——同纹理不同 MVP 分两段
+        // 相机切换 = 段边界（per-call 相机）——同纹理不同 MVP 分两段
         let mut b = Batch::new();
-        b.push_vertices(BatchTopology::Triangles, None, &quad_verts(0.0, 0.0));
-        b.set_mvp(Some(Mat4::from_translation(glam::Vec3::ONE)));
-        b.push_vertices(BatchTopology::Triangles, None, &quad_verts(50.0, 0.0));
+        b.push_vertices(BatchTopology::Triangles, None, &quad_verts(0.0, 0.0), Mat4::IDENTITY);
+        b.push_vertices(
+            BatchTopology::Triangles,
+            None,
+            &quad_verts(50.0, 0.0),
+            Mat4::from_translation(glam::Vec3::ONE),
+        );
         assert_eq!(b.tris.segments.len(), 2, "MVP 切换开新段");
-        b.reset_mvp();
-        b.push_vertices(BatchTopology::Triangles, None, &quad_verts(100.0, 0.0));
-        assert_eq!(b.tris.segments.len(), 3, "回 Auto 又一段");
+        b.push_vertices(BatchTopology::Triangles, None, &quad_verts(100.0, 0.0), Mat4::IDENTITY);
+        assert_eq!(b.tris.segments.len(), 3, "换回又一段");
         // 同 MVP 续段
-        b.push_vertices(BatchTopology::Triangles, None, &quad_verts(150.0, 0.0));
+        b.push_vertices(BatchTopology::Triangles, None, &quad_verts(150.0, 0.0), Mat4::IDENTITY);
         assert_eq!(b.tris.segments.len(), 3, "同 MVP 同纹理续段");
     }
 
@@ -979,7 +976,7 @@ mod batch_tests {
         // 会话 model 变换已删除（2026-11-28——per-call transform= py 侧
         // 烘焙）——顶点原样入流，无隐藏矩阵
         let mut b = Batch::new();
-        b.push_vertices(BatchTopology::Triangles, None, &quad_verts(0.0, 0.0));
+        b.push_vertices(BatchTopology::Triangles, None, &quad_verts(0.0, 0.0), Mat4::IDENTITY);
         let first = b.tris.vertices.first().expect("顶点已入流");
         assert_eq!(first.pos, [0.0, 0.0, 0.0], "顶点原样（无 model 烘）");
     }
@@ -991,7 +988,7 @@ mod batch_tests {
         let mut b = Batch::new();
         b.set_wireframe(true);
         b.set_color([1.0, 0.0, 0.0, 1.0]);
-        b.push_quad(0.0, 0.0, 10.0, 10.0, [1.0, 0.0, 0.0, 1.0], None);
+        b.push_quad(0.0, 0.0, 10.0, 10.0, [1.0, 0.0, 0.0, 1.0], None, Mat4::IDENTITY);
         assert!(!b.cur_wireframe, "线框已消费复位");
         assert_eq!(b.cur_color, DEFAULT_DRAW_COLOR, "色已消费复位");
     }

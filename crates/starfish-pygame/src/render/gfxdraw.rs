@@ -34,10 +34,11 @@ use super::material::SpriteBlend;
 ///
 /// `buf` 自带拓扑/剔除/深度/混合；这里的 `depth` / `blend` 是段级覆盖
 /// （`draw_batch` 的 kwargs / 会话 `set_depth`），`None` = 用 buf 自身的值。
-/// `mvp` 是 push 时刻的会话相机快照（段边界 = 相机切换）。
+/// `mvp` 是 push 时刻的**显式段相机**（画布 NDC 域——per-call `camera=`
+/// 或像素正交；段边界 = 矩阵切换）。
 pub(crate) struct GeoItem {
     pub buf: Arc<VertexBuf>,
-    pub mvp: Option<Mat4>,
+    pub mvp: Mat4,
     pub depth: Option<bool>,
     pub blend: Option<SpriteBlend>,
     pub wireframe: bool,
@@ -60,11 +61,8 @@ fn draw_geo(pass: &mut RenderPass, item: &GeoItem, ctx: &EncodeCtx) {
         return;
     }
     let buf = &item.buf;
-    // 相机：段级覆盖优先，否则 Auto 兜底；统一左乘呈现拟合（同 sprite 段）
-    let mvp = match &item.mvp {
-        Some(custom) => ctx.fit * *custom,
-        None => ctx.fit * ctx.camera.mvp,
-    };
+    // 相机：段级显式 MVP（画布 NDC 域），统一左乘呈现拟合（同 sprite 段）
+    let mvp = ctx.fit * item.mvp;
     let cam = seg_cam_bind(ctx.gpu, &mvp);
     let mut opts = buf.options(ctx.samples);
     if let Some(b) = item.blend {

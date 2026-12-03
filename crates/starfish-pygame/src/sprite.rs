@@ -375,7 +375,9 @@ impl Group {
             );
             let uvs = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
             let color = [1.0, 1.0, 1.0, s.alpha];
-            target.with_batch(|b| b.push_quad_corners(corners, uvs, color, Some(tex)));
+            // 精灵 = 画布 2D 层（像素正交段——per-call 相机缺省）
+            let mvp = target.draw_mvp(None);
+            target.with_batch(|b| b.push_quad_corners(corners, uvs, color, Some(tex), mvp));
         }
     }
 

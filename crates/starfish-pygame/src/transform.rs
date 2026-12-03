@@ -118,7 +118,9 @@ fn warped_corners(out: &Surface, s: &Surface, corners: [[f32; 2]; 4], uvs: [[f32
         .try_into()
         .expect("四角四元素");
     let f = out.render();
-    f.with_batch(|b| b.push_quad_corners(centered, uvs, [1.0; 4], Some(s.texture())));
+    // 离屏面恒像素正交（逻辑==物理）
+    let mvp = crate::render::pixel_ortho_mvp((ow as u32, oh as u32));
+    f.with_batch(|b| b.push_quad_corners(centered, uvs, [1.0; 4], Some(s.texture()), mvp));
     f.end(); // Surface 会话：打包 = 提交
 }
 

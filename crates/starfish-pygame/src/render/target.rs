@@ -60,14 +60,26 @@ fn rgba(c: impl Into<Color>) -> [f32; 4] {
 pub trait DrawTarget {
     /// 填充整个目标（恒像素段——盖满语义不受会话相机/显式相机影响）
     fn fill(&self, color: impl Into<Color>);
+
+    /// 本次绘制的段 MVP：显式 `camera` 优先；缺省 = 像素正交（pygame
+    /// 画布域，中心原点、y 向上）。相机不再有会话状态（2026-12-03
+    /// `set_camera`/`clear_camera` 退役——per-call 自包含，与
+    /// `set_transform` 退役同款）。
+    fn draw_mvp(&self, camera: Option<&GameCamera>) -> Mat4 {
+        camera
+            .map(|c| c.mvp())
+            .unwrap_or_else(|| super::pixel_ortho_mvp(self.logical_size()))
+    }
+
     /// 画一张离屏面（渲染统一 draw 面的 texture 通道）：源面 quad
     /// (0,0)-(sw,sh) 按目标中心锚直绘（会话 model 变换已删除——位置/
     /// 旋转/缩放由调用方 per-call 烘或 draw_surface kwarg 承载）；相机
-    /// = 会话 cur_mvp（段）。源自动 flush。
+    /// = `camera` 参数（None → 像素正交）。源自动 flush。
     ///
     /// 默认管线 cull=none——镜像矩阵（det<0）绕序天然安全。
-    fn draw_surface(&self, src: &Surface) {
+    fn draw_surface(&self, src: &Surface, camera: Option<&GameCamera>) {
         src.flush();
+        let mvp = self.draw_mvp(camera);
         let (hw, hh) = (src.size32().0 * 0.5, src.size32().1 * 0.5);
         self.with_batch(|b| {
             b.push_quad_corners_3d(
@@ -80,14 +92,21 @@ pub trait DrawTarget {
                 [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
                 src.blit_tint(),
                 Some(&src.texture),
+                mvp,
             );
         });
     }
     /// 中心锚画面（便利口：quad 中心对位 `center`——旋转帧等"中心对位"
-    /// 场景的正典；仍按会话 transform 复合变换）
-    fn draw_surface_centered(&self, src: &Surface, center: (f32, f32)) {
+    /// 场景的正典）
+    fn draw_surface_centered(
+        &self,
+        src: &Surface,
+        center: (f32, f32),
+        camera: Option<&GameCamera>,
+    ) {
         // 中心锚后 draw_surface 本身就是中心对位的——只需额外平移到 center
         src.flush();
+        let mvp = self.draw_mvp(camera);
         let (hw, hh) = (src.size32().0 * 0.5, src.size32().1 * 0.5);
         let (cx, cy) = center;
         self.with_batch(|b| {
@@ -101,13 +120,21 @@ pub trait DrawTarget {
                 [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
                 src.blit_tint(),
                 Some(&src.texture),
+                mvp,
             );
         });
     }
     /// 子区域画面（area 语义）：src 的 uv 子矩形贴为 `aw×ah` quad
-    ///（aw/ah = 子区域像素尺寸），按会话 transform 放置。源自动 flush。
-    fn draw_surface_uv(&self, src: &Surface, uv: [f32; 4], tint: impl Into<Color>) {
+    ///（aw/ah = 子区域像素尺寸）
+    fn draw_surface_uv(
+        &self,
+        src: &Surface,
+        uv: [f32; 4],
+        tint: impl Into<Color>,
+        camera: Option<&GameCamera>,
+    ) {
         src.flush();
+        let mvp = self.draw_mvp(camera);
         let (sw, sh) = src.size32();
         let (aw, ah) = ((uv[2] - uv[0]) * sw, (uv[3] - uv[1]) * sh);
         let (hw, hh) = (aw * 0.5, ah * 0.5);
@@ -125,13 +152,16 @@ pub trait DrawTarget {
                 [[uv[0], uv[1]], [uv[2], uv[1]], [uv[2], uv[3]], [uv[0], uv[3]]],
                 color,
                 Some(&src.texture),
+                mvp,
             );
         });
     }
-    /// 显式矩阵画面（**非会话状态机形态**——矩阵全权承载放置，不复合
-    /// 会话 transform；绑定层 PySurface 离屏对离屏贴图用）。源自动 flush。
+    /// 显式矩阵画面（**矩阵全权**——放置由 `mat` 一肩担下，故不收
+    /// camera：段恒像素正交，矩阵是唯一变换来源；绑定层 PySurface
+    /// 离屏对离屏贴图用）。源自动 flush。
     fn draw_surface_tf(&self, src: &Surface, mat: Mat4, tint: Option<[f32; 4]>) {
         src.flush();
+        let mvp = super::pixel_ortho_mvp(self.logical_size());
         let (sw, sh) = src.size32();
         let (hw, hh) = (sw * 0.5, sh * 0.5);
         let mut color = src.blit_tint();
@@ -148,6 +178,7 @@ pub trait DrawTarget {
                 [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
                 color,
                 Some(&src.texture),
+                mvp,
             );
         });
     }
@@ -170,8 +201,10 @@ pub trait DrawTarget {
         tint: Option<[f32; 4]>,
         alpha: Option<f32>,
         state: DrawState,
+        camera: Option<&GameCamera>,
     ) {
         src.flush();
+        let mvp = self.draw_mvp(camera);
         let (sw, sh) = src.size32();
         let (hw, hh) = (sw * 0.5, sh * 0.5);
         let mut color = src.blit_tint();
@@ -215,7 +248,7 @@ pub trait DrawTarget {
             ],
         };
         self.with_batch(|b| {
-            b.push_quad_corners_3d_state(corners, uvs, color, Some(&src.texture), state, false);
+            b.push_quad_corners_3d_state(corners, uvs, color, Some(&src.texture), state, false, mvp);
         });
     }
     /// 任意带贴图三角网格（通用 draw 面——外部动画运行时适配层
@@ -230,8 +263,10 @@ pub trait DrawTarget {
         uvs: &[f32],
         indices: &[u16],
         color: [f32; 4],
+        camera: Option<&GameCamera>,
     ) {
         texture.flush();
+        let mvp = self.draw_mvp(camera);
         let mut verts: Vec<SpriteVertex> = Vec::with_capacity(indices.len());
         for tri in indices.chunks_exact(3) {
             for &i in tri {
@@ -244,7 +279,7 @@ pub trait DrawTarget {
             }
         }
         self.with_batch(|b| {
-            b.push_vertices(BatchTopology::Triangles, Some(texture.texture()), &verts);
+            b.push_vertices(BatchTopology::Triangles, Some(texture.texture()), &verts, mvp);
         });
     }
 
@@ -256,8 +291,10 @@ pub trait DrawTarget {
         texture: Option<&Texture>,
         points: &[(f32, f32)],
         color: impl Into<Color>,
+        camera: Option<&GameCamera>,
     ) {
         let c = rgba(color);
+        let mvp = self.draw_mvp(camera);
         let verts: Vec<SpriteVertex> = points
             .iter()
             .map(|(x, y)| SpriteVertex {
@@ -267,7 +304,7 @@ pub trait DrawTarget {
             })
             .collect();
         self.with_batch(|b| {
-            b.push_vertices(topo, texture, &verts);
+            b.push_vertices(topo, texture, &verts, mvp);
         });
     }
     /// 索引点集直入 batch（kind 任选；push_geometry 内做 GLES 兼容的
@@ -278,14 +315,16 @@ pub trait DrawTarget {
         points: &[(f32, f32)],
         indices: &[u16],
         color: impl Into<Color>,
+        camera: Option<&GameCamera>,
     ) {
         let c = rgba(color);
+        let mvp = self.draw_mvp(camera);
         let verts: Vec<ShapeVertex> = points
             .iter()
             .map(|(x, y)| ShapeVertex::new([*x, *y, 0.0], c))
             .collect();
         let geom = Geometry::indexed(verts, indices.to_vec());
-        self.with_batch(|b| b.push_geometry(kind, &geom, [0.0, 0.0], c));
+        self.with_batch(|b| b.push_geometry(kind, &geom, [0.0, 0.0], c, mvp));
     }
     /// 目标尺寸（像素）
     fn size(&self) -> (u32, u32);
@@ -296,8 +335,8 @@ pub trait DrawTarget {
     /// gfx 几何直入（GPU 侧驻留图元：顶点零展开、每帧零拷贝）
     ///
     /// 走 gfx 的 `shape.wgsl` 管线（[`starfish_gfx::shape_pipeline`]），
-    /// 相机 = 会话 `cur_mvp` 段；`blend` / `wireframe` 为段级覆盖
-    /// （`None` = 用 buf 自身的混合档）。段序恒在填充流 / 线流之后。
+    /// 段 MVP = `camera` 现算（缺省像素正交）；`blend` / `wireframe` 为
+    /// 段级覆盖（`None` = 用 buf 自身的混合档）。段序恒在填充流 / 线流之后。
     /// 本方法只负责入段——管线选取、深度三态、线框变体全在
     /// [`render::gfxdraw`](super::gfxdraw)（与 Python `pygame.gfxdraw` 对应）。
     fn push_vertex_buf(
@@ -305,25 +344,14 @@ pub trait DrawTarget {
         buf: Arc<starfish_gfx::VertexBuf>,
         blend: Option<SpriteBlend>,
         wireframe: bool,
+        camera: Option<&GameCamera>,
     ) {
-        self.with_batch(|b| b.push_vertex_buf(buf, blend, wireframe));
+        let mvp = self.draw_mvp(camera);
+        self.with_batch(|b| b.push_vertex_buf(buf, blend, wireframe, mvp));
     }
 
-    /// 会话相机切换（渲染统一 draw 面——per-draw 相机段；默认转发 batch。
-    /// 域分层 v3：收 GameCamera 唯一类型）
-    fn set_camera(&self, camera: &GameCamera) {
-        self.with_batch(|b| b.set_mvp(Some(camera.mvp())));
-    }
-
-    /// 目标逻辑尺寸（像素基线段 / clear_camera 的正交来源）
+    /// 目标逻辑尺寸（像素基线段的正交来源）
     fn logical_size(&self) -> (u32, u32);
-
-    /// 清除会话相机覆盖（clear_camera——v3.1：**显式回落像素基线段**，
-    /// 画布正交按目标逻辑尺寸现算；未声明域 = None 段 = NDC 直通）
-    fn clear_camera(&self) {
-        let pixel = super::pixel_ortho_mvp(self.logical_size());
-        self.with_batch(|b| b.set_mvp(Some(pixel)));
-    }
 
     /// 当前 gfxdraw 绘制色（one-shot 状态；默认紫色）
     fn current_draw_color(&self) -> [f32; 4] {
@@ -356,8 +384,10 @@ pub trait DrawTarget {
         points: &[f32],
         indices: &[u16],
         color: [f32; 4],
+        camera: Option<&GameCamera>,
     ) {
-        self.with_batch(|b| b.push_stream(topo, points, indices, color));
+        let mvp = self.draw_mvp(camera);
+        self.with_batch(|b| b.push_stream(topo, points, indices, color, mvp));
     }
 }
 
@@ -415,9 +445,6 @@ pub struct Screen {
     /// 逻辑画布尺寸（脚本 set_mode 语义尺寸——Android 嵌入下物理表面
     /// 恒原生窗口、逻辑独立；呈现 = 等比缩放居中）
     logical: Cell<(u32, u32)>,
-    /// 显式相机（域分层 v3：**None = 无相机**——呈现走 NDC 恒等默认域；
-    /// set_camera 一次设置跨会话/resize/换画布缓存）
-    pub(crate) camera: RefCell<Option<GameCamera>>,
     /// 首包映射参数打点哨兵（呈现排障；一次性）
     pack_logged: Cell<bool>,
     /// 延迟叠加队列（[`Screen::defer_overlay`] 的排程；present 时统一执行）
@@ -464,7 +491,6 @@ impl Screen {
             samples,
             transparent_bg: Cell::new(false),
             logical: Cell::new(physical),
-            camera: RefCell::new(None),
             clear_color: Cell::new(cfg_clear_color),
             pack_logged: Cell::new(false),
             pending_overlays: RefCell::new(Vec::new()),
@@ -492,23 +518,8 @@ impl Screen {
 
     /// 逻辑画布尺寸登记（set_mode 语义尺寸；Android 嵌入下 = 脚本请求
     /// 值，物理表面恒原生窗口——呈现按等比缩放居中映射）。
-    /// **域分层 v3**：相机与画布尺寸解耦——present_fit 独立现算（
-    /// canvas_letterbox 每帧现算），显式相机跨画布变化缓存不动。
     pub fn set_logical_size(&self, width: u32, height: u32) {
         self.logical.set((width, height));
-    }
-
-    /// **显式设置 Camera**（域分层 v3：唯一域切换口，一次设置缓存）。
-    /// 脚本通过 pygame.render.game_camera_ortho/perspective 构造后传入；
-    /// 跨会话/resize/换画布恒定（物理面 = 设备事实由 present_fit 独立
-    /// 现算承担，相机基底 = world→画布 脚本构造意图不被改写）。
-    pub fn set_game_camera(&self, camera: crate::camera::Camera) {
-        *self.camera.borrow_mut() = Some(camera);
-    }
-
-    /// 当前显式相机（None = 未设置——绑定层回写跳过）
-    pub fn get_camera(&self) -> Option<crate::camera::Camera> {
-        self.camera.borrow().clone()
     }
 
     /// 逻辑画布尺寸（`get_size()` 的返回语义）
@@ -543,18 +554,6 @@ impl Screen {
     pub fn present_fit(&self) -> Mat4 {
         let (_scale, _ox, _oy, sx, sy) = self.canvas_letterbox();
         Mat4::from_scale(Vec3::new(sx, sy, 1.0))
-    }
-
-    /// 呈现映射 MVP（write_camera_mvp 单参 / rapier debug follow 消费
-    /// ——与 pack 主绘制同一两段式）。**显式相机 = 其 mvp()（world→画布
-    /// 基底）；未显式 = NDC 恒等**（域分层 v3：无相机默认域——raw 顶点
-    /// 直通 NDC，本口组合 present_fit 后 = 纯 letterbox 单段）。
-    pub fn present_mvp(&self) -> Mat4 {
-        self.camera
-            .borrow()
-            .as_ref()
-            .map(|c| c.mvp())
-            .unwrap_or_else(GameCamera::ndc_mvp)
     }
 
     /// 物理点 → 逻辑点（输入坐标映射；呈现映射的逆变换——等比缩放 +
@@ -790,15 +789,13 @@ impl Screen {
                     scale, ox, oy, scissor,
                 ));
             }
-            // 呈现映射（域分层 v3.1 2026-11-19，**全显式收敛**）：None 段
-            // = fit × Screen.camera.mvp()（图元 API 与显式相机同一公式，
-            // 无例外面）；无相机 → present_mvp 内部落 NDC 恒等（裸管
-            // 线原生域直通，错位显眼易诊断）；Some 段 = 会话快照 MVP
-            // （gfxdraw.set_camera）。像素域 = 显式 set_camera（像素正
-            // 交相机）声明，不再有内置像素隐式默认
+            // 呈现映射（域分层 v3.1 2026-11-19，**全显式收敛**）：每段自持
+            // MVP（画布 NDC 域：per-call camera 或像素正交），统一左乘
+            // present_fit。Screen 无会话相机（2026-12-03 状态机退役）→
+            // rig 兜底恒 NDC 恒等（仅裸管道路径会落到）。
             let fit_ndc = self.present_fit();
             let mut camera = self.gpu.camera.borrow_mut();
-            camera.mvp = self.present_mvp();
+            camera.mvp = GameCamera::ndc_mvp();
             let mut ctx = EncodeCtx {
                 gpu: &self.gpu,
                 camera: &camera,
@@ -1205,34 +1202,20 @@ impl DrawTarget for Screen {
         // 用逻辑尺寸：桌面逻辑==物理恒等不受影响；Android 窗口化
         // 逻辑<物理，用物理尺寸会把 letterbox 右/下黑边一起涂成
         // 画布色（真机实测：黑边只剩左侧半条）。
-        // **结构性像素段**（v3.1：盖满的是画布不是世界——显式置像素
-        // 正交，不随会话/全局相机漂移；保存/恢复）
+        // **结构性像素段**（v3.1：盖满的是画布不是世界——恒像素正交，
+        // 不随任何调用方相机漂移）
         let (w, h) = self.logical_size();
         let pixel = super::pixel_ortho_mvp((w, h));
         self.with_batch(|b| {
-            let saved = b.mvp_snapshot();
-            b.set_mvp(Some(pixel));
             // 远平面填充 quad（2026-11-12：深度会话 fill 若 z=0 → 全屏
             // 写深度 0.0 = 3D 全拒黑屏；背景恒最远 z=1.0）
-            b.push_fill_quad(-(w as f32) / 2.0, -(h as f32) / 2.0, w as f32, h as f32, rgba(color));
-            b.set_mvp(saved);
-        });
-    }
-
-    fn draw_surface(&self, src: &Surface) {
-        src.flush();
-        let (sw, sh) = src.size32();
-        self.with_batch(|b| {
-            b.push_quad_corners_3d(
-                [
-                    [-sw / 2.0, -sh / 2.0, 0.0],
-                    [sw / 2.0, -sh / 2.0, 0.0],
-                    [sw / 2.0, sh / 2.0, 0.0],
-                    [-sw / 2.0, sh / 2.0, 0.0],
-                ],
-                [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
-                src.blit_tint(),
-                Some(&src.texture),
+            b.push_fill_quad(
+                -(w as f32) / 2.0,
+                -(h as f32) / 2.0,
+                w as f32,
+                h as f32,
+                rgba(color),
+                pixel,
             );
         });
     }
@@ -1280,25 +1263,11 @@ enum PassKind<'a> {
 
 impl<'a> RenderPass<'a> {
     fn screen(target: &'a Screen, depth: bool) -> Self {
-        let p = Self { kind: PassKind::Screen(target), depth };
-        p.reset_draw_state();
-        p
+        Self { kind: PassKind::Screen(target), depth }
     }
 
     fn surface(target: &'a Surface, depth: bool) -> Self {
-        let p = Self { kind: PassKind::Surface(target), depth };
-        p.reset_draw_state();
-        p
-    }
-
-    /// 会话开始重置绘制状态（Auto 兜底相机——新会话新状态，不残留
-    /// 上一会话的 set_camera）
-    fn reset_draw_state(&self) {
-        match &self.kind {
-            PassKind::Screen(s) => s.with_batch(|b| b.reset_mvp()),
-            PassKind::Surface(s) => s.with_batch(|b| b.reset_mvp()),
-            PassKind::Mrt { batch, .. } => batch.borrow_mut().reset_mvp(),
-        }
+        Self { kind: PassKind::Surface(target), depth }
     }
 
     /// 显式完成指令打包（按值消费——结束后不可再画，类型级保证）
@@ -1357,24 +1326,8 @@ impl<'a> RenderPass<'a> {
 
     // ── 绘制状态机（渲染统一 draw 面：per-draw 相机/变换）──────────
     //
-    // 会话级状态——每目标（Screen/Surface/MRT）独立持有，互不串线；
-    // 旧全局 `set_default_camera`（CameraState::Manual）随此接口退役。
-
-    /// 会话相机切换（后续 push 进新段；影响本会话剩余绘制——**仅本
-    /// 会话/本目标**，其他会话与其他目标不受影响）。**域分层 v3**：
-    /// 收 GameCamera（唯一相机类型——render::camera::Camera 已退役；
-    /// 构造 logical==physical 时 fit 恒等 = 纯投影，会话段数学不变）
-    pub fn set_camera(&self, camera: &GameCamera) {
-        self.with_batch(|b| b.set_mvp(Some(camera.mvp())));
-    }
-
-    /// 清除会话相机覆盖（**显式回落像素基线段**——v3.1：画布正交是
-    /// clear 的落点语义（pygame 画布基线），非隐式默认；未声明域 =
-    /// None 段 = NDC 直通。resize 天然跟随——像素基线按逻辑画布现算）
-    pub fn clear_camera(&self) {
-        let pixel = super::pixel_ortho_mvp(self.logical_size());
-        self.with_batch(|b| b.set_mvp(Some(pixel)));
-    }
+    // 相机已 per-call 参数化（2026-12-03 会话级 set_camera/clear_camera
+    // 退役——状态机旧壳已拆，绘制自包含）。
 
     /// 会话级延迟叠加（**通用客人直绘的会话形态**，2026-10-24——"画到
     /// 哪个目标"由会话对象表达；也是获取原生 RenderPass 的规范路径：
@@ -1439,8 +1392,8 @@ impl<'a> RenderPass<'a> {
     }
 
     /// 画离屏面（= [`DrawTarget::draw_surface`]）
-    pub fn draw_surface(&self, src: &Surface) {
-        DrawTarget::draw_surface(self, src)
+    pub fn draw_surface(&self, src: &Surface, camera: Option<&GameCamera>) {
+        DrawTarget::draw_surface(self, src, camera)
     }
 
 }
@@ -1468,23 +1421,22 @@ impl DrawTarget for RenderPass<'_> {
                 // MRT：全部绘制走会话自己的 batch（一次 pass 写所有目标）——
                 // 不可绕道各 Surface 的 fill（各自 batch 会被后续 draw_surface
                 // 的自动 flush 二次提交，覆盖 MRT pass 输出，批次十五实测）。
-                // 恒像素段（reset_mvp → None 段，盖满语义）
+                // 恒像素段（盖满语义）
                 let (w, h) = (self.size().0 as f32, self.size().1 as f32);
+                let pixel = super::pixel_ortho_mvp((w as u32, h as u32));
                 self.with_batch(|b| {
-                    let saved = b.mvp_snapshot();
-                    b.reset_mvp();
-                    b.push_quad(-w / 2.0, -h / 2.0, w, h, rgba(color), None);
-                    b.set_mvp(saved);
+                    b.push_quad(-w / 2.0, -h / 2.0, w, h, rgba(color), None, pixel);
                 });
             }
         }
     }
-    fn draw_surface(&self, src: &Surface) {
+    fn draw_surface(&self, src: &Surface, camera: Option<&GameCamera>) {
         match &self.kind {
-            PassKind::Screen(s) => s.draw_surface(src),
-            PassKind::Surface(s) => s.draw_surface(src),
+            PassKind::Screen(s) => s.draw_surface(src, camera),
+            PassKind::Surface(s) => s.draw_surface(src, camera),
             PassKind::Mrt { .. } => {
                 src.flush();
+                let mvp = self.draw_mvp(camera);
                 let (sw, sh) = src.size32();
                 self.with_batch(|b| {
                     b.push_quad_corners_3d(
@@ -1497,6 +1449,7 @@ impl DrawTarget for RenderPass<'_> {
                         [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
                         src.blit_tint(),
                         Some(&src.texture),
+                        mvp,
                     );
                 });
             }
@@ -1895,17 +1848,16 @@ impl DrawTarget for Surface {
 
     fn fill(&self, color: impl Into<Color>) {
         let (w, h) = self.size32();
+        let pixel = super::pixel_ortho_mvp((w as u32, h as u32));
         self.with_batch(|b| {
-            let saved = b.mvp_snapshot();
-            b.reset_mvp();
-            b.push_quad(-w / 2.0, -h / 2.0, w, h, rgba(color), None);
-            b.set_mvp(saved);
+            b.push_quad(-w / 2.0, -h / 2.0, w, h, rgba(color), None, pixel);
         });
     }
 
-    fn draw_surface(&self, src: &Surface) {
+    fn draw_surface(&self, src: &Surface, camera: Option<&GameCamera>) {
         self.assert_not_self(src);
         src.flush();
+        let mvp = self.draw_mvp(camera);
         let (sw, sh) = src.size32();
         self.with_batch(|b| {
             b.push_quad_corners_3d(
@@ -1918,6 +1870,7 @@ impl DrawTarget for Surface {
                 [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
                 src.blit_tint(),
                 Some(&src.texture),
+                mvp,
             );
         });
     }
