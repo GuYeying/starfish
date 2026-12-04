@@ -12,9 +12,10 @@ use std::num::NonZeroIsize;
 use std::ptr::NonNull;
 
 use raw_window_handle::{
-    AndroidDisplayHandle, AndroidNdkWindowHandle, DisplayHandle, HandleError, HasDisplayHandle,
-    HasWindowHandle, RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
-    Win32WindowHandle, WindowHandle, WindowsDisplayHandle,
+    AndroidDisplayHandle, AndroidNdkWindowHandle, AppKitDisplayHandle, AppKitWindowHandle,
+    DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawDisplayHandle,
+    RawWindowHandle, UiKitDisplayHandle, UiKitWindowHandle, WaylandDisplayHandle,
+    WaylandWindowHandle, Win32WindowHandle, WindowHandle, WindowsDisplayHandle,
 };
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use raw_window_handle::{WebCanvasWindowHandle, WebDisplayHandle};
@@ -33,6 +34,19 @@ impl HasWindowHandle for Window {
                 let mut handle = Win32WindowHandle::new(hwnd);
                 handle.hinstance = NonZeroIsize::new(hinstance as isize);
                 RawWindowHandle::Win32(handle)
+            }
+            // macOS: wgpu's Metal backend wants the content view.
+            // macOS：wgpu 的 Metal 后端要的是内容视图。
+            SfHandle::AppKit { ns_view, .. } => {
+                let ptr = NonNull::new(ns_view).ok_or(HandleError::Unavailable)?;
+                RawWindowHandle::AppKit(AppKitWindowHandle::new(ptr))
+            }
+            // iOS: the root view; its layer is owned by the view hierarchy,
+            // so rwh's handle (view only) is the whole mapping.
+            // iOS：根视图；layer 由视图层级持有，rwh 句柄只有 view 一个字段。
+            SfHandle::UiKit { ui_view, .. } => {
+                let ptr = NonNull::new(ui_view).ok_or(HandleError::Unavailable)?;
+                RawWindowHandle::UiKit(UiKitWindowHandle::new(ptr))
             }
             SfHandle::Android { a_native_window } => {
                 let ptr = NonNull::new(a_native_window).ok_or(HandleError::Unavailable)?;
@@ -56,14 +70,15 @@ impl HasWindowHandle for Window {
                 let ptr = NonNull::new(canvas).ok_or(HandleError::Unavailable)?;
                 RawWindowHandle::WebCanvas(WebCanvasWindowHandle::new(ptr))
             }
-            // Backends not landed yet (macOS / Linux / iOS, and the Web arm
-            // on non-wasm builds).
-            // 未落地平台（macOS/Linux/iOS 及非 wasm 的 Web 臂）
+            // Backends not landed yet (the Web arm on non-wasm builds).
+            // 未落地平台（非 wasm 构建的 Web 臂）
             _ => return Err(HandleError::Unavailable),
         };
         // SAFETY: the pointer comes from a live window; the 'a borrow is
-        // tied to &self.
-        // SAFETY: 指针来自存活的窗口，'a 借用期与 &self 绑定。
+        // tied to &self. The caller must still respect platform thread
+        // requirements (AppKit / UiKit: main thread only).
+        // SAFETY: 指针来自存活的窗口，'a 借用期与 &self 绑定；
+        // 调用方仍须遵守平台线程约束（AppKit / UiKit 仅限主线程）。
         Ok(unsafe { WindowHandle::borrow_raw(raw) })
     }
 }
@@ -74,6 +89,12 @@ impl HasDisplayHandle for Window {
             // rwh 0.6's Windows display handle carries no data.
             // rwh 0.6 的 Windows display 句柄不携带数据。
             SfHandle::Win32 { .. } => RawDisplayHandle::Windows(WindowsDisplayHandle::new()),
+            // macOS: AppKit's display handle is empty (rwh 0.6).
+            // macOS：AppKit 的 display 句柄为空（rwh 0.6）。
+            SfHandle::AppKit { .. } => RawDisplayHandle::AppKit(AppKitDisplayHandle::new()),
+            // iOS: likewise empty.
+            // iOS：同样为空。
+            SfHandle::UiKit { .. } => RawDisplayHandle::UiKit(UiKitDisplayHandle::new()),
             SfHandle::Android { .. } => RawDisplayHandle::Android(AndroidDisplayHandle::new()),
             // Linux (Wayland): the display side carries the wl_display
             // pointer.
