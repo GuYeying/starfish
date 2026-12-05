@@ -43,9 +43,6 @@ pub struct RenderSurface{
     msaa_texture: Option<wgpu::Texture>,
     msaa_view: Option<Arc<TextureView>>,
 
-    // 遮挡查询（Web/emscripten 上为 None：GL 仿真栈不支持，见 new() 内注释）
-    occlusion_query_set: Option<Arc<wgpu::QuerySet>>,
-
     pending_cmds: Vec<CommandBuffer>,
 
     // 启动期诊断（ms 级定位——首帧上屏时刻 + probe 快照自耗累计）
@@ -81,25 +78,6 @@ impl RenderSurface{
         // 先读出 MSAA 采样数（to_wgpu 按值消费 settings）
         let sample_count = surface_settings.sample_count.max(1);
         let config = surface_settings.to_wgpu(caps, size, downlevel_caps);
-
-
-        // ==============================================
-        // 创建遮挡查询（native 默认开启；Web 不创建）
-        // ==============================================
-        // ⚠️ Web（wasm32-unknown-unknown，WebGL2 后端）上保守不创建：
-        // 浏览器实现对查询的支持面不一致（原 emscripten GL 仿真只映射 EXT 系
-        // 查询函数，创建 QuerySet 直接 TypeError）。遮挡查询属于
-        // features.rs 的"原生 only 位"，不创建（descriptor 允许 None）。
-        #[cfg(not(target_arch = "wasm32"))]
-        let occlusion_query_set = Some(Arc::new(device.create_query_set(
-            &wgpu::QuerySetDescriptor {
-                label: Some("occlusion_query"),
-                ty: wgpu::QueryType::Occlusion,
-                count: 1,
-            },
-        )));
-        #[cfg(target_arch = "wasm32")]
-        let occlusion_query_set = None;
 
 
         // ==============================================
@@ -192,8 +170,6 @@ impl RenderSurface{
             sample_count,
             msaa_texture,
             msaa_view,
-
-            occlusion_query_set:occlusion_query_set,
 
             pending_cmds: Vec::new(),
 
@@ -344,7 +320,7 @@ impl RenderSurface{
                 }),
                 stencil_ops: None,
             }),
-            occlusion_query_set: self.occlusion_query_set.as_deref(),
+            occlusion_query_set: None,
             timestamp_writes: None,
             multiview_mask: None,
         });

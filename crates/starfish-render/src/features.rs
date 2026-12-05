@@ -47,6 +47,9 @@ use wgpu::{Adapter, Features};
 /// - `TIMESTAMP_QUERY`：profiler 地基（消费：`begin_render_pass` 的 timestamp_writes 参数）
 /// - `POLYGON_MODE_LINE`：线框（消费：`RenderPipelineBuilder::wireframe`）
 ///
+/// 遮挡查询不在此列：WebGPU 把它定为 **core**（`GPUFeatureName` 里没有
+/// occlusion-query 这一项），wgpu 的 `Features` 也就没有对应位，无需请求。
+///
 /// Web / 移动端不支持的位由 [`resolve`] 掩码自动剥离。
 /// 想摘除某项：`GpuSettings::disable_features(...)`。
 pub fn core() -> Features {

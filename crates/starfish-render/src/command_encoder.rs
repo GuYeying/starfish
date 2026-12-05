@@ -114,9 +114,10 @@ impl CommandEncoder {
 
     /// 把查询结果解析进缓冲区（每结果 8 字节 u64）
     ///
-    /// `query_indices` 为要解析的查询下标范围；
-    /// 目标缓冲建议用 `RenderResourceAccess::create_query_result_buffer`
-    /// （MAP_READ | COPY_DST | QUERY_RESOLVE），提交后 `map_async` 回读。
+    /// `query_indices` 为要解析的查询下标范围；目标缓冲用
+    /// [`RenderResourceAccess::create_query_readback`] 的 `resolve` 字段
+    /// （QUERY_RESOLVE | COPY_SRC）——注意 wgpu 30 不允许 MAP_READ 与
+    /// QUERY_RESOLVE 同 buffer，回读走 readback 的 staging 段。
     pub fn resolve_query_set(
         &mut self,
         query_set: &QuerySet,

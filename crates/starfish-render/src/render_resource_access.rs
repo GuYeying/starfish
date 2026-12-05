@@ -25,6 +25,28 @@ pub struct RenderResourceAccess{
     default_depth_format:TextureFormat,
 }
 
+/// 查询结果回读对（wgpu 30 的拆段形态）
+///
+/// `MAP_READ` 不能与 `QUERY_RESOLVE` 共存于同一个 buffer（wgpu 30 校验：
+/// `MAP` 只能配反向的 `COPY`），所以回读必须两段：
+/// `resolve_query_set` 写 [`Self::resolve`]（QUERY_RESOLVE | COPY_SRC），
+/// 再 `copy_buffer_to_buffer` 进 [`Self::staging`]（MAP_READ | COPY_DST），
+/// 最后映射 staging。把这对强耦合 buffer 绑在一起，调用方不用记两套 usage。
+pub struct QueryReadback {
+    /// `resolve_query_set` 的目标（QUERY_RESOLVE | COPY_SRC）
+    pub resolve: wgpu::Buffer,
+    /// 映射读出的中转（MAP_READ | COPY_DST）
+    pub staging: wgpu::Buffer,
+    count: u32,
+}
+
+impl QueryReadback {
+    /// 槽位数
+    pub fn count(&self) -> u32 {
+        self.count
+    }
+}
+
 
 impl RenderResourceAccess {
     pub(crate) fn new(
@@ -103,16 +125,79 @@ impl RenderResourceAccess {
         }))
     }
 
-    /// 创建查询结果回读缓冲（MAP_READ | COPY_DST | QUERY_RESOLVE，每结果 8 字节）
-    pub fn create_query_result_buffer(&self, label: Option<&str>, count: u32) -> wgpu::Buffer {
-        self.device.create_buffer(&wgpu::BufferDescriptor {
-            label,
-            size: (count as u64) * 8,
-            usage: wgpu::BufferUsages::MAP_READ
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::QUERY_RESOLVE,
+    /// 创建查询结果回读对（resolve 目标 + staging）
+    ///
+    /// wgpu 30 不允许 `MAP_READ` 与 `QUERY_RESOLVE` 共存于同一个 buffer
+    /// （校验原文：`MAP` usage can only be combined with the opposite
+    /// `COPY`），所以回读必须两段走——这个结构把强耦合的一对绑在一起，
+    /// 调用方不用自己记两套 usage。
+    ///
+    /// 用法：`resolve_query_set(..., &rb.resolve, 0)` → 提交 → 下一帧/帧末
+    /// [`Self::read_query_results`]。
+    pub fn create_query_readback(&self, label: Option<&str>, count: u32) -> QueryReadback {
+        let count = count.max(1);
+        let size = (count as u64) * 8;
+        let resolve_label = label.map(|l| format!("{l}_resolve"));
+        let staging_label = label.map(|l| format!("{l}_staging"));
+        let resolve = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: resolve_label.as_deref(),
+            size,
+            usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
-        })
+        });
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: staging_label.as_deref(),
+            size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        QueryReadback { resolve, staging, count }
+    }
+
+    /// 同步读取查询结果（`resolve_query_set` 写进 [`QueryReadback::resolve`] 的 u64 数组）
+    ///
+    /// 内部：`copy_buffer_to_buffer(resolve → staging)` → 独立提交 →
+    /// `map_async` → `poll(Wait)`。**会阻塞等 GPU**——调试 / 离线分析用，
+    /// 逐帧循环里别在这里等。调用前须已提交含 `resolve_query_set` 的命令
+    /// 缓冲，否则读到的是上一次的值。
+    ///
+    /// 语义：遮挡查询 **0 = 全遮，非 0 = 有采样通过**（原生后端返回计数、
+    /// 不做归一化，DX12 实测为通过像素数；WebGPU 规范才是 boolean）；
+    /// 时间戳是原始 tick（乘 [`wgpu::Queue::get_timestamp_period`] 得纳秒）。
+    /// 映射失败返回空 Vec。
+    pub fn read_query_results(&self, readback: &QueryReadback) -> Vec<u64> {
+        let size = (readback.count as u64) * 8;
+        let mut encoder = self.create_command_encoder();
+        encoder.copy_buffer_to_buffer(&readback.resolve, 0, &readback.staging, 0, size);
+        self.queue.submit([encoder.finish()]);
+
+        let slice = readback.staging.slice(0..size);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res.is_ok());
+        });
+        // 等 GPU 完成并在本线程冲刷回调（wgpu 的 map 回调跑在 poll 调用线程）
+        let _ = self.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+        if rx.try_recv() != Ok(true) {
+            return Vec::new();
+        }
+        let out = match slice.get_mapped_range() {
+            Ok(view) => {
+                let values: Vec<u64> = view
+                    .chunks_exact(8)
+                    .map(|c| u64::from_ne_bytes(c.try_into().expect("8 字节分块")))
+                    .collect();
+                // 先释放视图再 unmap（视图借用期未结束不能解映射）
+                drop(view);
+                values
+            }
+            Err(_) => Vec::new(),
+        };
+        readback.staging.unmap();
+        out
     }
 
     /// 创建裸缓冲（查询结果、staging、uniform 等原始用途；参数开放，语义同 wgpu）
