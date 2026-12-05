@@ -34,11 +34,13 @@
 pub mod batch;
 pub mod gfxdraw;
 pub mod material;
+pub mod occlusion;
 pub mod session;
 pub mod target;
 pub mod texture;
 
 pub use batch::{Batch, BatchTopology, GeometryKind, SpriteVertex};
+pub use occlusion::OcclusionProbe;
 pub use crate::camera::Camera;
 pub use material::{DrawState, SpriteBlend, SPRITE_MRT_WGSL, SPRITE_WGSL};
 pub use session::{begin_screen, begin_targets, end_screen, end_targets, with_screen,

@@ -27,7 +27,7 @@ use starfish_render::bind_group::bind_group::BindGroup;
 use starfish_render::render_entry::{RenderContextError, RenderEntry};
 use starfish_render::render_pass::attachments::{ColorAttachment, DepthAttachment};
 use starfish_render::render_pass::render_pass::RenderPass as SfRenderPass;
-use starfish_render::render_resource_access::RenderResourceAccess;
+use starfish_render::render_resource_access::{QueryReadback, RenderResourceAccess};
 use starfish_render::render_surface::RenderSurface;
 use starfish_render::settings::{GpuSettings, SurfaceSettings};
 use starfish_we::Window;
@@ -449,6 +449,10 @@ pub struct Screen {
     pack_logged: Cell<bool>,
     /// 延迟叠加队列（[`Screen::defer_overlay`] 的排程；present 时统一执行）
     pending_overlays: RefCell<Vec<Box<dyn FnOnce(&mut OverlayCtx)>>>,
+    /// 帧序号（`ensure_begun` 开新帧自增——遮挡探针"一帧只提交一次"的判据）
+    frame_seq: Cell<u64>,
+    /// 本帧是否已 pack 过（遮挡探针的前提：深度须已承接场景内容）
+    packed: Cell<bool>,
 }
 
 impl Screen {
@@ -494,6 +498,8 @@ impl Screen {
             clear_color: Cell::new(cfg_clear_color),
             pack_logged: Cell::new(false),
             pending_overlays: RefCell::new(Vec::new()),
+            frame_seq: Cell::new(0),
+            packed: Cell::new(false),
         })
     }
 
@@ -711,6 +717,10 @@ impl Screen {
             .borrow_mut()
             .begin_frame(clear, 1.0);
         self.begun.set(ok);
+        if ok {
+            self.frame_seq.set(self.frame_seq.get() + 1);
+            self.packed.set(false);
+        }
         ok
     }
 
@@ -821,6 +831,10 @@ impl Screen {
             self.surface.borrow_mut().submit_single(cmd);
         }
         self.batch.borrow_mut().clear();
+        // 深度已由本 pass 清 + 绘制承接（遮挡探针的前提）
+        if depth {
+            self.packed.set(true);
+        }
     }
 
     // ── 叠加渲染通道（自绘内容直绘屏幕的通用出口）──────────────────
@@ -844,6 +858,28 @@ impl Screen {
     /// 交换链 MSAA 采样数（外接渲染器管线须匹配，否则 wgpu 校验错）
     pub fn sample_count(&self) -> u32 {
         self.samples
+    }
+
+    /// 进程级 GPU 句柄（引擎内部件——遮挡探针建 query set / 管线用）
+    pub(crate) fn gpu_handle(&self) -> &Arc<Gpu> {
+        &self.gpu
+    }
+
+    /// 当前帧序号（`ensure_begun` 开新帧自增；帧内恒定）
+    pub(crate) fn frame_seq(&self) -> u64 {
+        self.frame_seq.get()
+    }
+
+    /// 本帧是否已 pack 过（深度承接前提）
+    pub(crate) fn packed_this_frame(&self) -> bool {
+        self.packed.get()
+    }
+
+    /// 建一个遮挡探针（[`super::occlusion::OcclusionProbe`]）：`count` 个
+    /// 槽位，各自一条 query set + 回读通道。进程内可建多个互不干扰。
+    /// 探测的提交点须在本帧 pack 之后、present 之前。
+    pub fn occlusion_probe(&self, count: u32) -> super::occlusion::OcclusionProbe {
+        super::occlusion::OcclusionProbe::new(&self.gpu, count)
     }
 
     /// 帧生命周期状态串（诊断探针——begun/color_frame/尺寸一屏可读）
@@ -879,11 +915,18 @@ impl Screen {
     /// 叠加执行体（with/defer 两形态共用）：组上下文 → 执行 → 收口提交
     /// （Box<dyn FnOnce> 本就实现 FnOnce，present 排程直接传入）
     fn run_overlay<F: FnOnce(&mut OverlayCtx)>(&self, f: F) {
+        let _ = self.run_overlay_r(f);
+    }
+
+    /// 叠加执行体（**带回值形态**）：`None` = 表面未就绪 / 帧未开，闭包
+    /// 未曾执行——调用方据「是否提交成功」决定要不要记账（遮挡探针的
+    /// 一帧一次判据依赖本返回值，静默跳过时不能视为已提交）。
+    pub(crate) fn run_overlay_r<R>(&self, f: impl FnOnce(&mut OverlayCtx) -> R) -> Option<R> {
         if !self.ensure_begun() {
-            return;
+            return None;
         }
         let Some(color) = self.surface.borrow().get_current_color_attachment() else {
-            return;
+            return None;
         };
         let depth = self.surface.borrow().get_current_depth_attachment();
         let mut ctx = OverlayCtx {
@@ -899,13 +942,13 @@ impl Screen {
             format: self.format,
             samples: self.samples,
         };
-        f(&mut ctx);
+        let out = f(&mut ctx);
         let mut cmds = std::mem::take(&mut ctx.pre_pass_cmds);
         cmds.push(ctx.encoder.finish());
         self.surface.borrow_mut().submit(cmds);
+        Some(out)
     }
 }
-
 /// 叠加通道上下文（[`Screen::with_overlay`] 闭包参数）：encoder 与当前帧
 /// 附件/GPU 句柄由引擎收口，调用方按需开通道、写通道前命令——全程只接触
 /// wgpu / starfish-render 公共类型（依赖单向红线的接口面）。
@@ -953,6 +996,55 @@ impl OverlayCtx {
             .begin_render_pass(label, &color_refs, depth_att, None, None, None);
         draw(&mut pass);
         pass.end();
+    }
+
+    /// 遮挡探测通道：挂 `query_set` 开一条通道，收口时 resolve 到
+    /// `readback`（中转 + 可映射两段一并写入，随通道同一次提交）。
+    ///
+    /// 与 [`Self::with_pass`] 的两处**故意相反**：
+    /// - **颜色只 Load 不落盘**——靠探针管线自己不写颜色（
+    ///   `PipelineOptions::no_color_write`，写掩码全关）来保证包围盒不留
+    ///   痕。这里**不能**用 `StoreOp::Discard`：D3D12 的 render-pass
+    ///   discard 会把整个目标内容置为未定义，之前画好的场景一起消失
+    ///   （实测黑屏，baseline 对照定位）；
+    /// - **深度 LoadOp::Load 承接**——探针要测的就是"场景已绘内容挡住了
+    ///   它没有"，清 1.0 会让一切恒可见（with_pass 的客人叠加语义恰好
+    ///   相反，故不复用）。
+    ///
+    /// 前提：本帧已 pack 过（深度里才有场景内容）。
+    pub fn with_occlusion_pass<'q>(
+        &'q mut self,
+        label: &str,
+        query_set: &'q wgpu::QuerySet,
+        readback: &QueryReadback,
+        draw: impl FnOnce(&mut SfRenderPass),
+    ) {
+        let color_refs: [&Option<ColorAttachment>; 1] = [&self.color];
+        let mut depth_att = self.depth.take();
+        if let Some(d) = &mut depth_att {
+            d.load = wgpu::LoadOp::Load;
+            d.store = wgpu::StoreOp::Store;
+        }
+        let mut pass = self.encoder.begin_render_pass(
+            label,
+            &color_refs,
+            depth_att,
+            None,
+            Some(query_set),
+            None,
+        );
+        draw(&mut pass);
+        pass.end();
+        let count = readback.count();
+        self.encoder
+            .resolve_query_set(query_set, 0..count, &readback.resolve, 0);
+        self.encoder.copy_buffer_to_buffer(
+            &readback.resolve,
+            0,
+            &readback.staging,
+            0,
+            (count as u64) * 8,
+        );
     }
 
     /// GPU 缓冲回读（**诊断口**——draw 时点真值取证；写链二分专用）。

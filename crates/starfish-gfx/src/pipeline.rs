@@ -83,6 +83,11 @@ pub struct PipelineOptions {
     pub cull: CullMode,
     /// 面着色（2D 与线段缺省 [`Shading::None`]，3D 填充缺省 [`Shading::Flat`]）
     pub shading: Shading,
+    /// 不写颜色（`ColorWrites::EMPTY`）：深度照测、片元照跑，但一个颜色
+    /// 通道都不落盘。遮挡探针用——探针的包围盒必须参与深度测试又绝不能
+    /// 在画面上留痕（`StoreOp::Discard` 是错的：D3D12 的 render-pass
+    /// discard 会把**整个**目标内容置为未定义，之前画的东西一起丢）。
+    pub no_color_write: bool,
 }
 
 impl PipelineOptions {
@@ -95,6 +100,7 @@ impl PipelineOptions {
             blend: BlendMode::Alpha,
             cull: CullMode::None,
             shading: Shading::None,
+            no_color_write: false,
         }
     }
 
@@ -151,6 +157,12 @@ impl PipelineOptions {
         self.shading = shading;
         self
     }
+
+    /// 不写颜色（遮挡探针的深灰形态——见 [`Self::no_color_write`]）
+    pub fn with_no_color_write(mut self, on: bool) -> Self {
+        self.no_color_write = on;
+        self
+    }
 }
 
 /// 管线变体键（颜色格式 × 拓扑 × 深度 × 采样数 × 混合 × 剔除 × 面着色）
@@ -164,6 +176,7 @@ struct VariantKey {
     blend: BlendMode,
     cull: CullMode,
     shading: Shading,
+    no_color_write: bool,
 }
 
 thread_local! {
@@ -195,6 +208,7 @@ pub fn shape_pipeline(
         blend: opts.blend,
         cull: opts.cull,
         shading: opts.shading,
+        no_color_write: opts.no_color_write,
     };
     if let Some(hit) = VARIANTS.with(|c| c.borrow().get(&key).cloned()) {
         return hit;
@@ -208,16 +222,26 @@ pub fn shape_pipeline(
         Shading::None => "fs_main",
         Shading::Flat => "fs_lit",
     };
-    let pipeline = access
-        .render_pipeline_builder_2d(&shader)
-        .depth_mode(opts.depth)
-        .depth_write(writes_depth)
-        .topology(opts.topology)
-        .blend(opts.blend)
-        .cull(opts.cull)
-        .fragment_entry(fragment_entry.to_string())
-        .sample_count(key.sample_count)
-        .build(&[camera_bind], mesh, Some("gfx_shape"));
+    let pipeline = {
+        let mut builder = access
+            .render_pipeline_builder_2d(&shader)
+            .depth_mode(opts.depth)
+            .depth_write(writes_depth)
+            .topology(opts.topology)
+            .blend(opts.blend)
+            .cull(opts.cull)
+            .fragment_entry(fragment_entry.to_string())
+            .sample_count(key.sample_count);
+        if opts.no_color_write {
+            // 深度专用形态：颜色目标挂上（满足 pass 校验）但写掩码全关
+            builder.color_targets(&vec![Some(wgpu::ColorTargetState {
+                format: access.color_format(),
+                blend: None,
+                write_mask: wgpu::ColorWrites::empty(),
+            })]);
+        }
+        builder.build(&[camera_bind], mesh, Some("gfx_shape"))
+    };
     VARIANTS.with(|c| c.borrow_mut().insert(key, pipeline.clone()));
     pipeline
 }

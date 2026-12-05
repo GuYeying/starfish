@@ -159,6 +159,7 @@ impl VertexBuf {
             } else {
                 Shading::None
             },
+            no_color_write: false,
         }
     }
 
