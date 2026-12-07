@@ -311,6 +311,14 @@ fn translate(e: WindowEvent) -> Option<Event> {
             mouse::set_pos(x, y);
             Some(Event::MouseMotion { x, y })
         }
+        WindowEvent::MouseMotionRaw { dx, dy } => {
+            // 设备计数 → 逻辑单位（除以 letterbox 缩放），y 翻成引擎的
+            // 向上为正；累加进相对模式缓冲，脚本经 get_rel() 取走。
+            // 不上报脚本——增量本身就是查询接口。
+            let (dx, dy) = display::map_delta(dx, -dy);
+            mouse::add_rel(dx, dy);
+            Some(Event::Other)
+        }
         WindowEvent::MouseDown { button } => {
             let (b, (x, y)) = (mouse_button(button), mouse::get_pos());
             mouse::press(b);

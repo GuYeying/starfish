@@ -44,6 +44,7 @@ use windows_sys::Win32::System::LibraryLoader as lib;
 use windows_sys::Win32::UI::HiDpi as hid;
 use windows_sys::Win32::Graphics::Dwm as dwm;
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+use windows_sys::Win32::UI::Input as input;
 
 use crate::error::WindowError;
 use crate::event::Event;
@@ -110,6 +111,11 @@ struct WndState {
     /// Mouse confined to the window client area (`ClipCursor`).
     /// 鼠标被捕获在窗口客户区内（ClipCursor）。
     mouse_grabbed: bool,
+    /// In relative mouse mode: `WM_INPUT` packets are decoded into
+    /// `Event::MouseMotionRaw` (raw input registered for this window).
+    /// 是否处于相对鼠标模式：`WM_INPUT` 报文解码成
+    /// `Event::MouseMotionRaw`（本窗口已注册原始输入）。
+    mouse_relative: bool,
     /// Window opacity (1.0 = opaque; <1.0 requires `WS_EX_LAYERED`).
     /// 窗口不透明度（1.0 = 全不透明；<1.0 需 WS_EX_LAYERED）。
     opacity: f32,
@@ -357,12 +363,22 @@ impl WindowInner {
         unsafe { (*self.state).mouse_grabbed }
     }
 
-    /// Relative mouse mode, v0 approximation: clip + hide cursor (a true
-    /// raw-input mode awaits Raw Input integration).
-    /// 相对鼠标模式 v0 近似：抓屏 + 隐藏光标（真·原始输入模式待接 Raw Input）。
+    /// Relative mouse mode: clip + hide cursor + **raw input**. The
+    /// `WM_INPUT` stream (`RAWMOUSE.lLastX/lLastY`) is what makes turning
+    /// independent of the window edge — the cursor is only a visual
+    /// artifact at this point.
+    /// 相对鼠标模式：抓屏 + 隐藏光标 + **原始输入**。`WM_INPUT` 流
+    /// （`RAWMOUSE.lLastX/lLastY`）让转向不再受窗口边界支配——此时光标
+    /// 只是视觉产物。
     pub(crate) fn set_mouse_relative(&self, enable: bool) {
         self.set_mouse_grabbed(enable);
         self.set_cursor_visible(!enable);
+        // SAFETY: hwnd / state valid for the window's lifetime.
+        // SAFETY: hwnd / state 在窗口存活期内有效。
+        unsafe {
+            (*self.state).mouse_relative = enable;
+            register_raw_mouse(if enable { Some(self.hwnd) } else { None });
+        }
     }
 
     pub(crate) fn set_cursor_visible(&self, visible: bool) {
@@ -891,6 +907,7 @@ impl WindowInner {
                 saved_placement: None,
                 cursor_visible: true,
                 mouse_grabbed: false,
+                mouse_relative: false,
                 opacity: 1.0,
                 corner_radius: 0,
             }));
@@ -1031,6 +1048,93 @@ impl WindowInner {
     }
 }
 
+/// Registers / unregisters mouse raw input for `hwnd`.
+///
+/// `RIDEV_INPUTSINK` keeps delivering while another window holds focus —
+/// which is what a game window wants when it still owns the capture; the
+/// script is expected to leave relative mode on `FocusLost`.
+/// `RIDEV_REMOVE` (null target) tears the registration down.
+///
+/// 为 `hwnd` 注册 / 注销鼠标原始输入。
+///
+/// `RIDEV_INPUTSINK` 让窗口失焦后仍收到报文——对"丢了焦点但还握着抓取"
+/// 的游戏窗口正是所需；脚本应在 `FocusLost` 时自行退出相对模式。
+/// 注销用 `RIDEV_REMOVE`（目标传空）。
+unsafe fn register_raw_mouse(hwnd: Option<HWND>) {
+    let (flags, target) = match hwnd {
+        Some(h) => (input::RIDEV_INPUTSINK, h),
+        None => (input::RIDEV_REMOVE, ptr::null_mut()),
+    };
+    let dev = input::RAWINPUTDEVICE {
+        usUsagePage: 0x01, // HID_USAGE_PAGE_GENERIC
+        usUsage: 0x02,     // HID_USAGE_GENERIC_MOUSE
+        dwFlags: flags,
+        hwndTarget: target,
+    };
+    // SAFETY: `dev` 是栈上有效描述符，1 项，结构尺寸由编译器给出。
+    unsafe {
+        input::RegisterRawInputDevices(&dev, 1, mem::size_of::<input::RAWINPUTDEVICE>() as u32);
+    }
+}
+
+/// Decodes one `WM_INPUT` packet into `Event::MouseMotionRaw`.
+///
+/// Absolute-coordinate devices (remote desktop, some tablets) report
+/// `MOUSE_MOVE_ABSOLUTE`; their deltas are meaningless for a look vector,
+/// so they are skipped rather than feeding garbage into it.
+///
+/// 把一条 `WM_INPUT` 报文解码成 `Event::MouseMotionRaw`。
+///
+/// 绝对坐标设备（远程桌面、部分数位板）会报 `MOUSE_MOVE_ABSOLUTE`，其
+/// 增量对视角无意义——直接跳过，避免把垃圾喂进去。
+unsafe fn read_raw_mouse(state: &mut WndState, lparam: LPARAM) {
+    // SAFETY: `lparam` 是 WM_INPUT 的报文句柄；缓冲按 8 字节对齐分配，
+    // 尺寸由第一趟查询给出，第二趟写入不超过该尺寸。
+    unsafe {
+        let header = mem::size_of::<input::RAWINPUTHEADER>() as u32;
+        let mut size = 0u32;
+        input::GetRawInputData(
+            lparam as input::HRAWINPUT,
+            input::RID_INPUT,
+            ptr::null_mut(),
+            &mut size,
+            header,
+        );
+        if size == 0 {
+            return;
+        }
+        // u64 words keep the buffer 8-byte aligned (RAWINPUT holds HANDLE /
+        // WPARAM). / u64 承载保证 8 字节对齐（RAWINPUT 含 HANDLE / WPARAM）。
+        let mut buf = vec![0u64; (size as usize).div_ceil(8)];
+        let mut got = size;
+        let read = input::GetRawInputData(
+            lparam as input::HRAWINPUT,
+            input::RID_INPUT,
+            buf.as_mut_ptr().cast(),
+            &mut got,
+            header,
+        );
+        if read != size {
+            return;
+        }
+        let raw = &*(buf.as_ptr() as *const input::RAWINPUT);
+        if raw.header.dwType != input::RIM_TYPEMOUSE {
+            return;
+        }
+        let mouse = &raw.data.mouse;
+        if mouse.usFlags & input::MOUSE_MOVE_ABSOLUTE != 0 {
+            return;
+        }
+        let (dx, dy) = (mouse.lLastX, mouse.lLastY);
+        if dx != 0 || dy != 0 {
+            state.push(Event::MouseMotionRaw {
+                dx: dx as f64,
+                dy: dy as f64,
+            });
+        }
+    }
+}
+
 /// The window procedure: state attachment + size cache + event translation
 /// (see [`translate`]) + system-default fallback. Same thread as
 /// `poll_event`.
@@ -1073,6 +1177,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if state.corner_radius > 0 && wparam as u32 != wm::SIZE_MINIMIZED {
                 apply_corner_region(hwnd, state.corner_radius);
             }
+        }
+
+        // Raw mouse input (relative mode): decode the packet, then hand it
+        // to the default procedure — WM_INPUT must reach DefWindowProcW or
+        // the RAWINPUT buffer is never released.
+        // 原始鼠标输入（相对模式）：先解码报文，再交默认过程释放——
+        // WM_INPUT 必须走到 DefWindowProcW，否则 RAWINPUT 缓冲泄漏。
+        if msg == wm::WM_INPUT {
+            if state.mouse_relative {
+                read_raw_mouse(state, lparam);
+            }
+            return wm::DefWindowProcW(hwnd, msg, wparam, lparam);
         }
 
         // Event translation: Some = handled, return the result to the

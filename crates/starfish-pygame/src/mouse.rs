@@ -16,6 +16,11 @@ thread_local! {
     static LAST_READ: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
     /// 光标可见态（set_visible 维护；窗口实际态可能被系统改写）
     static VISIBLE: Cell<bool> = const { Cell::new(true) };
+    /// 相对模式下的原始增量累加（逻辑单位、y 向上；**不取整**——余量
+    /// 留在这里，慢速移动才不会被截成 0）
+    static REL: Cell<(f64, f64)> = const { Cell::new((0.0, 0.0)) };
+    /// 是否处于相对模式（set_relative 维护；窗口层无廉价查询）
+    static RELATIVE: Cell<bool> = const { Cell::new(false) };
 }
 
 
@@ -60,13 +65,55 @@ pub fn get_pos() -> (i32, i32) {
 }
 
 /// 相对位移（自上次 get_rel 调用起；pygame 语义——连续调用逐段累加）
+///
+/// 两种模式：**绝对模式** = 位置差分（光标撞到窗口边界就归零）；
+/// **相对模式** = 硬件增量累加（`add_rel` 由事件翻译填充，**永不因
+/// 边界归零**——FPS 用这个）。取整的余量留在累加器里，慢速移动不会
+/// 被截成 0。
 pub fn get_rel() -> (i32, i32) {
+    if is_relative() {
+        return REL.with(|r| {
+            let (ax, ay) = r.get();
+            let (ix, iy) = (ax as i32, ay as i32);
+            r.set((ax - ix as f64, ay - iy as f64));
+            (ix, iy)
+        });
+    }
     let cur = get_pos();
     LAST_READ.with(|last| {
         let d = (cur.0 - last.get().0, cur.1 - last.get().1);
         last.set(cur);
         d
     })
+}
+
+/// 相对鼠标模式开关（raw input）：开启后光标被限制 / 隐藏，指针设备改
+/// 报**硬件增量**——`get_rel()` 从"位置差分"切成"增量累加"，转向不再
+/// 受窗口边界支配。FPS 转向原语。
+///
+/// 各端机制：Windows `RAWMOUSE`（WM_INPUT）/ macOS
+/// `CGGetLastMouseDelta` / Wayland `zwp_relative_pointer_v1` / Web
+/// Pointer Lock。移动端 no-op。
+pub fn set_relative(enable: bool) {
+    RELATIVE.with(|r| r.set(enable));
+    REL.with(|r| r.set((0.0, 0.0)));
+    // 绝对模式的差分基准同步到当前位置——切回绝对模式时不甩假位移
+    let pos = get_pos();
+    LAST_READ.with(|l| l.set(pos));
+    let _ = super::display::with_window(|w| w.set_mouse_relative(enable));
+}
+
+/// 相对模式态（引擎侧记录；窗口层无廉价查询口）
+pub fn is_relative() -> bool {
+    RELATIVE.with(|r| r.get())
+}
+
+/// 累积一帧内的原始增量（逻辑单位、y 向上）——事件翻译专用
+pub(crate) fn add_rel(dx: f64, dy: f64) {
+    REL.with(|r| {
+        let (x, y) = r.get();
+        r.set((x + dx, y + dy));
+    });
 }
 
 /// 三键状态（左/中/右，pygame 惯例）

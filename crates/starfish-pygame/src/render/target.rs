@@ -574,6 +574,18 @@ impl Screen {
         )
     }
 
+    /// 物理增量 → 逻辑增量的等比比（letterbox 缩放）。偏移对增量无
+    /// 意义，只需要比例——`map_point_to_logical` 的增量版。
+    /// **不夹取**：鼠标增量可以超出画布，不该被裁。
+    pub(crate) fn map_scale(&self) -> f64 {
+        let (scale, _, _, _, _) = self.canvas_letterbox();
+        if scale > 1e-6 {
+            scale
+        } else {
+            1.0
+        }
+    }
+
     /// 窗口尺寸变化（交换链 + 深度重建；相机不动——present_fit 独立
     /// 现算按新表面适配，显式相机跨 resize 缓存，域分层 v3）
     pub fn resize(&self, width: u32, height: u32) {

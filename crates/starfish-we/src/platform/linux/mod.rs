@@ -47,6 +47,11 @@ use sctk_adwaita::{AdwaitaFrame, FrameConfig};
 use smithay_client_toolkit::reexports::csd_frame::{
     CursorIcon, DecorationsFrame, FrameAction, FrameClick, ResizeEdge as CsdResizeEdge,
 };
+use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::client::{
+    zwp_confined_pointer_v1::ZwpConfinedPointerV1, zwp_locked_pointer_v1::ZwpLockedPointerV1,
+    zwp_pointer_constraints_v1::Lifetime,
+};
+use smithay_client_toolkit::reexports::protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1::ZwpRelativePointerV1;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel::ResizeEdge as XdgResizeEdge;
 use smithay_client_toolkit::subcompositor::SubcompositorState;
 use smithay_client_toolkit::{
@@ -58,6 +63,8 @@ use smithay_client_toolkit::{
     registry_handlers,
     seat::{
         Capability, SeatHandler, SeatState,
+        pointer_constraints::{PointerConstraintsHandler, PointerConstraintsState},
+        relative_pointer::{RelativeMotionEvent, RelativePointerHandler, RelativePointerState},
         keyboard::{
             KeyEvent, KeyboardHandler, Keysym, Modifiers as SctkModifiers, RawModifiers, RepeatInfo,
         },
@@ -176,6 +183,20 @@ struct WaylandState {
     /// Translated events waiting for `poll_event`.
     /// 等待 `poll_event` 取走的已翻译事件。
     pending: VecDeque<Event>,
+    /// Pointer constraints (`zwp_pointer_constraints_v1`) — relative mode
+    /// locks the pointer onto the surface.
+    /// 指针约束（`zwp_pointer_constraints_v1`）——相对模式把指针锁在
+    /// surface 上。
+    pointer_constraints: PointerConstraintsState,
+    /// Relative pointer manager (`zwp_relative_pointer_manager_v1`) — the
+    /// unaccelerated delta source compositors are allowed to hand out.
+    /// 相对指针管理器（`zwp_relative_pointer_manager_v1`）——合成器被允许
+    /// 给出的未加速增量源。
+    relative_pointer: RelativePointerState,
+    /// Live protocol objects while relative mode is on; dropping them
+    /// unlocks the pointer and stops the delta stream.
+    /// 相对模式期间的活协议对象；drop 即解锁并停发增量。
+    relative_session: Option<(ZwpLockedPointerV1, ZwpRelativePointerV1)>,
 }
 
 /// Client-side key-repeat synthesizer state.
@@ -432,6 +453,9 @@ impl WindowInner {
             repeat_info: RepeatInfo::Disable,
             repeat: None,
             pending: VecDeque::new(),
+            pointer_constraints: PointerConstraintsState::bind(&globals, &qh),
+            relative_pointer: RelativePointerState::bind(&globals, &qh),
+            relative_session: None,
         };
 
         // 7. Map the window: an initial EMPTY commit → the compositor
@@ -742,9 +766,46 @@ impl WindowInner {
         false
     }
 
-    pub(crate) fn set_mouse_relative(&self, _enable: bool) {
-        // zwp_relative_pointer_v1 is a follow-up.
-        // zwp_relative_pointer_v1 属后续项。
+    pub(crate) fn set_mouse_relative(&self, enable: bool) {
+        let Ok(mut core) = self.core.lock() else {
+            return;
+        };
+        if core.dead {
+            return;
+        }
+        let WaylandCore { queue, state } = &mut *core;
+        if enable {
+            if state.relative_session.is_some() {
+                return;
+            }
+            let qh = queue.handle();
+            let Some(tp) = state.themed_pointer.as_mut() else {
+                return;
+            };
+            let pointer = tp.pointer().clone();
+            let surface = state.window.wl_surface().clone();
+            // `Persistent`: the lock survives focus changes (a `Oneshot`
+            // lock drops as soon as the pointer leaves).
+            // `Persistent`：锁定跨焦点变化存活（`Oneshot` 一移出就丢）。
+            let locked = match state.pointer_constraints.lock_pointer(
+                &surface,
+                &pointer,
+                None,
+                Lifetime::Persistent,
+                &qh,
+            ) {
+                Ok(l) => l,
+                // 合成器不支持 pointer-constraints：如实退回，不假装
+                Err(_) => return,
+            };
+            let Ok(rel) = state.relative_pointer.get_relative_pointer(&pointer, &qh) else {
+                return;
+            };
+            state.relative_session = Some((locked, rel));
+        } else {
+            // drop 即销毁协议对象：解锁 + 停发增量
+            state.relative_session = None;
+        }
     }
 
     pub(crate) fn set_cursor_visible(&self, _visible: bool) {
@@ -1580,6 +1641,87 @@ impl WaylandState {
                 }
             }
             _ => {}
+        }
+    }
+}
+
+/// Pointer constraints: used to learn whether the compositor actually
+/// granted the lock (no `zwp_pointer_constraints_v1` support ⇒
+/// `lock_pointer` fails, and `set_mouse_relative` then reports "no relative
+/// mode" instead of pretending).
+///
+/// 指针约束：用来判断合成器是否真的批准了锁定（不支持
+/// `zwp_pointer_constraints_v1` 时 `lock_pointer` 失败，
+/// `set_mouse_relative` 据此当"没有相对模式"，不假装成功）。
+impl PointerConstraintsHandler for WaylandState {
+    fn confined(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _confined_pointer: &ZwpConfinedPointerV1,
+        _surface: &wl_surface::WlSurface,
+        _pointer: &wl_pointer::WlPointer,
+    ) {
+    }
+
+    fn unconfined(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _confined_pointer: &ZwpConfinedPointerV1,
+        _surface: &wl_surface::WlSurface,
+        _pointer: &wl_pointer::WlPointer,
+    ) {
+    }
+
+    fn locked(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _locked_pointer: &ZwpLockedPointerV1,
+        _surface: &wl_surface::WlSurface,
+        _pointer: &wl_pointer::WlPointer,
+    ) {
+    }
+
+    fn unlocked(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _locked_pointer: &ZwpLockedPointerV1,
+        _surface: &wl_surface::WlSurface,
+        _pointer: &wl_pointer::WlPointer,
+    ) {
+        // 合成器主动解锁（切焦点 / 用户操作）时，活对象虽还在但已失效
+        // ——清掉会话，别让上层以为还在收增量。我们自己 drop 触发的那次
+        // 也会走到这里，重清一次无害。
+        // The compositor can revoke the lock on its own (focus change, user
+        // action); the proxies still exist but no longer deliver. Clearing
+        // the session keeps callers from believing deltas keep coming. Our
+        // own drop lands here too; re-clearing is harmless.
+        self.relative_session = None;
+    }
+}
+
+/// Relative pointer motion: the compositor's **unaccelerated** delta. That
+/// is what makes Wayland line up with Windows `RAWMOUSE` (also
+/// unaccelerated) instead of drifting with each desktop's pointer-accel
+/// curve.
+///
+/// 相对指针位移：合成器给的**未加速**增量——用它才能和 Windows
+/// `RAWMOUSE`（同样未加速）对齐，而不是跟着各桌面的指针加速曲线漂。
+impl RelativePointerHandler for WaylandState {
+    fn relative_pointer_motion(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _relative_pointer: &ZwpRelativePointerV1,
+        _pointer: &wl_pointer::WlPointer,
+        event: RelativeMotionEvent,
+    ) {
+        let (dx, dy) = event.delta_unaccel;
+        if dx != 0.0 || dy != 0.0 {
+            self.pending.push_back(Event::MouseMotionRaw { dx, dy });
         }
     }
 }

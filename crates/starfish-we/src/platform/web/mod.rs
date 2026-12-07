@@ -128,6 +128,9 @@ struct Shared {
     pending: VecDeque<Event>,
     /// rAF 置位、poll 消费的重绘请求（合并去重）。
     redraw: bool,
+    /// 相对模式开关（`set_mouse_relative` 写；`on_mouse` 读它判定要不要
+    /// 把 `movementX/Y` 上报成 `Event::MouseMotionRaw`）。
+    relative: bool,
 }
 
 pub(crate) struct WindowInner {
@@ -148,6 +151,7 @@ impl WindowInner {
             shared: Rc::new(RefCell::new(Shared {
                 pending: VecDeque::new(),
                 redraw: false,
+                relative: false,
             })),
             _listeners: Vec::new(),
             _resize_observer: None,
@@ -373,11 +377,28 @@ impl WindowInner {
         false
     }
 
-    pub(crate) fn set_mouse_relative(&self, _enable: bool) {
-        Self::warn_once(
-            "mouse_relative",
-            "[starfish-we] web: relative mouse not supported in v0 / 相对鼠标 v0 暂不支持",
-        );
+    /// Relative mouse mode via **Pointer Lock**: the browser parks the
+    /// cursor and hands out unaccelerated `movementX/Y` — the closest thing
+    /// to raw input a page can get (and warp is simply not allowed).
+    ///
+    /// `requestPointerLock` requires *transient user activation*: call this
+    /// from inside a click / key handler, otherwise the browser rejects it
+    /// and only the cursor-hiding half takes effect.
+    ///
+    /// 相对鼠标模式（**Pointer Lock**）：浏览器把光标钉住，改发未加速的
+    /// `movementX/Y`——页面能拿到的最接近原始输入的东西（warp 则根本
+    /// 不被允许）。
+    ///
+    /// `requestPointerLock` 需要**瞬时用户激活**：必须在 click / key
+    /// 处理器里调用，否则浏览器拒绝，只生效"隐藏光标"那一半。
+    pub(crate) fn set_mouse_relative(&self, enable: bool) {
+        self.state.shared.borrow_mut().relative = enable;
+        self.set_cursor_visible(!enable);
+        if enable {
+            let _ = self.state.canvas.request_pointer_lock();
+        } else if let Some(doc) = self.state.canvas.owner_document() {
+            doc.exit_pointer_lock();
+        }
     }
 
     pub(crate) fn set_cursor_visible(&self, visible: bool) {
@@ -1055,7 +1076,27 @@ fn on_mouse(ctx: &Ctx, value: JsValue) {
     let (x, y) = canvas_coords(ctx, ev.client_x() as f64, ev.client_y() as f64);
     let mut shared = ctx.shared.borrow_mut();
     match ev.type_().as_str() {
-        "mousemove" => shared.pending.push_back(Event::MouseMoved { x, y }),
+        "mousemove" => {
+            // Pointer Lock 生效时：`movementX/Y` 是浏览器给的未加速增量，
+            // 直接当 raw 通道。未锁定（用户按了 ESC）就退回绝对模式语义
+            // ——`get_rel` 归零，不会误报。
+            if shared.relative
+                && ctx
+                    .canvas
+                    .owner_document()
+                    .and_then(|d| d.pointer_lock_element())
+                    .is_some()
+            {
+                let (dx, dy) = (ev.movement_x(), ev.movement_y());
+                if dx != 0 || dy != 0 {
+                    shared.pending.push_back(Event::MouseMotionRaw {
+                        dx: dx as f64,
+                        dy: dy as f64,
+                    });
+                }
+            }
+            shared.pending.push_back(Event::MouseMoved { x, y });
+        }
         "mousedown" | "mouseup" => {
             // W3C button: 0 left / 1 middle / 2 right / 3 back / 4 forward.
             // W3C button：0 左 / 1 中 / 2 右 / 3 后退 / 4 前进。

@@ -322,8 +322,25 @@ impl Window {
         self.inner.is_mouse_grabbed()
     }
 
-    /// Relative mouse mode (approximate: grab + hidden cursor).
-    /// 相对鼠标模式（近似实现：抓取 + 隐藏光标）。
+    /// Relative mouse mode: the cursor is confined / hidden and the
+    /// pointing device switches to reporting [`Event::MouseMotionRaw`]
+    /// deltas that never stop at a window edge — the FPS looking
+    /// primitive. Turning forever inside a fixed-size window is the point.
+    ///
+    /// Per-platform mechanism: Windows `RAWMOUSE` (`WM_INPUT`), macOS
+    /// `CGAssociateMouseAndMouseCursorPosition(0)` + `CGGetLastMouseDelta`,
+    /// Wayland `zwp_pointer_constraints_v1` + `zwp_relative_pointer_v1`,
+    /// Web Pointer Lock (`movementX/Y`, needs a user gesture). Mobile
+    /// platforms are a no-op.
+    ///
+    /// 相对鼠标模式：光标被限制 / 隐藏，指针设备改报
+    /// [`Event::MouseMotionRaw`] 增量，永不因撞到窗口边界而中断——FPS
+    /// 转向的原语。固定尺寸窗口里无限转向就是它的意义。
+    ///
+    /// 各端机制：Windows `RAWMOUSE`（`WM_INPUT`）、macOS
+    /// `CGAssociateMouseAndMouseCursorPosition(0)` + `CGGetLastMouseDelta`、
+    /// Wayland `zwp_pointer_constraints_v1` + `zwp_relative_pointer_v1`、
+    /// Web Pointer Lock（`movementX/Y`，需用户手势）。移动端 no-op。
     pub fn set_mouse_relative(&self, enable: bool) {
         self.inner.set_mouse_relative(enable)
     }

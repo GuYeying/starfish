@@ -768,6 +768,19 @@ pub fn map_point(x: f64, y: f64) -> (f64, f64) {
     })
 }
 
+/// 物理**增量** → 逻辑增量（只做等比缩放，不含 letterbox 偏移——
+/// 偏移对增量无意义）。相对模式鼠标（raw input）的换算口；display
+/// 未就绪 = 原样透传。
+pub fn map_delta(dx: f64, dy: f64) -> (f64, f64) {
+    SCREEN.with(|s| match s.borrow().as_ref() {
+        Some(screen) => {
+            let scale = screen.map_scale();
+            (dx / scale, dy / scale)
+        }
+        None => (dx, dy),
+    })
+}
+
 /// 窗口整体不透明度（0.0 透明 .. 1.0 不透明；桌面窗口合成——
 /// 桌宠/悬浮件形态。与 TRANSPARENT 创建旗标正交：前者调窗口整体
 /// alpha，后者让 alpha 0 区域透出桌面）

@@ -43,6 +43,7 @@
 mod translate;
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use objc2::rc::Retained;
@@ -69,6 +70,48 @@ static PENDING: Mutex<VecDeque<Event>> = Mutex::new(VecDeque::new());
 /// `windowDidResize`.
 /// 最近一次已知客户区尺寸（物理像素），由委托的 `windowDidResize` 维护。
 static SIZE: Mutex<(u32, u32)> = Mutex::new((0, 0));
+
+/// Relative mouse mode is active (`set_mouse_relative`).
+/// 相对鼠标模式是否激活（`set_mouse_relative` 维护）。
+static RELATIVE: AtomicBool = AtomicBool::new(false);
+
+/// Drains CoreGraphics' accumulated pointer delta (everything since the
+/// last call).
+///
+/// Precondition: `set_mouse_grabbed(true)` has already disconnected the
+/// cursor from the pointer (`CGAssociateMouseAndMouseCursorPosition(0)`) —
+/// the cursor stays put while the delta stream keeps flowing, which is
+/// exactly what FPS looking needs.
+///
+/// `emit = false` drops the stale accumulation (used on entering relative
+/// mode so the first frame does not fling the view).
+///
+/// 抽干 CoreGraphics 的原始指针增量（自上次调用起的累计）。
+///
+/// 前提：`set_mouse_grabbed(true)` 已把光标与指针断开
+/// （`CGAssociateMouseAndMouseCursorPosition(0)`）——光标不动而增量照走，
+/// 正是 FPS 转向要的东西。
+///
+/// `emit = false` 丢弃陈旧累计（进入相对模式时用，免得第一帧视角猛甩）。
+fn drain_relative(emit: bool) {
+    unsafe extern "C" {
+        fn CGGetLastMouseDelta(delta_x: *mut i32, delta_y: *mut i32);
+    }
+    // SAFETY: CoreGraphics 只写出参；与 AppKit 同在主线程调用。
+    unsafe {
+        let (mut dx, mut dy) = (0i32, 0i32);
+        CGGetLastMouseDelta(&mut dx, &mut dy);
+        if emit && (dx != 0 || dy != 0) {
+            PENDING
+                .lock()
+                .expect("PENDING poisoned / PENDING 锁中毒")
+                .push_back(Event::MouseMotionRaw {
+                    dx: dx as f64,
+                    dy: dy as f64,
+                });
+        }
+    }
+}
 
 // Tray icon handle slot (feature "tray"): the icon lives as long as the
 // stored handle — thread-local matching the main-thread affinity contract.
@@ -349,6 +392,16 @@ impl WindowInner {
                 self.app.sendEvent(&event);
             }
         }
+        // Relative mode: drain CoreGraphics' accumulated pointer delta.
+        // Has to happen **before** taking the PENDING lock (the drain takes
+        // it itself). Slicing one frame's motion across several
+        // `poll_event` calls is harmless — the engine layer accumulates.
+        // 相对模式：抽干 CoreGraphics 的累计指针增量。必须在拿 PENDING
+        // 锁**之前**（drain 内部要锁）。把一帧的位移切到多次
+        // `poll_event` 里无害——引擎层是累加的。
+        if RELATIVE.load(Ordering::Relaxed) {
+            drain_relative(true);
+        }
         let mut pending = PENDING
             .lock()
             .expect("PENDING poisoned / PENDING 锁中毒");
@@ -483,6 +536,11 @@ impl WindowInner {
     pub(crate) fn set_mouse_relative(&self, enable: bool) {
         self.set_mouse_grabbed(enable);
         self.set_cursor_visible(!enable);
+        RELATIVE.store(enable, Ordering::Relaxed);
+        if enable {
+            // 丢弃进入前的陈旧累计，否则第一帧视角会猛甩一下
+            drain_relative(false);
+        }
     }
 
     pub(crate) fn set_cursor_visible(&self, visible: bool) {

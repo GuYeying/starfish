@@ -532,6 +532,37 @@ pub enum Event {
         /// Y。
         y: f64,
     },
+    /// Raw relative motion straight from the pointing device (Windows
+    /// `RAWMOUSE`, Wayland `zwp_relative_pointer_v1`, macOS
+    /// `CGGetLastMouseDelta`, Web Pointer Lock `movementX/Y`).
+    ///
+    /// Produced **only** while [`crate::Window::set_mouse_relative(true)`]
+    /// is in effect, and never gated by the cursor hitting a window edge —
+    /// that is the whole point: an FPS can keep turning forever inside a
+    /// fixed-size window.
+    ///
+    /// The deltas are **unaccelerated device counts** (right / down
+    /// positive), not pixels: multiply by your own DPI/precision factor.
+    /// They arrive at hardware sample rate, so one frame may carry several.
+    ///
+    /// 指向设备的原始相对位移（Windows `RAWMOUSE` / Wayland
+    /// `zwp_relative_pointer_v1` / macOS `CGGetLastMouseDelta` / Web
+    /// Pointer Lock 的 `movementX/Y`）。
+    ///
+    /// **仅在** [`crate::Window::set_mouse_relative(true)`] 生效期间产生，
+    /// 且不受光标撞到窗口边界影响——这正是它的意义：FPS 可以在固定
+    /// 尺寸的窗口里无限转向。
+    ///
+    /// 增量是**未加速的设备计数**（右 / 下为正），不是像素：需自乘
+    /// DPI / 精度系数。按硬件采样率到达，一帧可能多条。
+    MouseMotionRaw {
+        /// Horizontal delta in device counts (right positive).
+        /// 水平增量（设备计数，右为正）。
+        dx: f64,
+        /// Vertical delta in device counts (down positive).
+        /// 垂直增量（设备计数，下为正）。
+        dy: f64,
+    },
     /// A mouse button was pressed.
     /// 鼠标键按下。
     MouseDown {
