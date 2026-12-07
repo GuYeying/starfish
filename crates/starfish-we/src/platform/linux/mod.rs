@@ -766,21 +766,21 @@ impl WindowInner {
         false
     }
 
-    pub(crate) fn set_mouse_relative(&self, enable: bool) {
+    pub(crate) fn set_mouse_relative(&self, enable: bool) -> bool {
         let Ok(mut core) = self.core.lock() else {
-            return;
+            return false;
         };
         if core.dead {
-            return;
+            return false;
         }
         let WaylandCore { queue, state } = &mut *core;
         if enable {
             if state.relative_session.is_some() {
-                return;
+                return true;
             }
             let qh = queue.handle();
             let Some(tp) = state.themed_pointer.as_mut() else {
-                return;
+                return false;
             };
             let pointer = tp.pointer().clone();
             let surface = state.window.wl_surface().clone();
@@ -796,15 +796,17 @@ impl WindowInner {
             ) {
                 Ok(l) => l,
                 // 合成器不支持 pointer-constraints：如实退回，不假装
-                Err(_) => return,
+                Err(_) => return false,
             };
             let Ok(rel) = state.relative_pointer.get_relative_pointer(&pointer, &qh) else {
-                return;
+                return false;
             };
             state.relative_session = Some((locked, rel));
+            true
         } else {
             // drop 即销毁协议对象：解锁 + 停发增量
             state.relative_session = None;
+            true
         }
     }
 

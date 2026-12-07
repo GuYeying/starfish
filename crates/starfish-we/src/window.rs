@@ -341,7 +341,16 @@ impl Window {
     /// `CGAssociateMouseAndMouseCursorPosition(0)` + `CGGetLastMouseDelta`、
     /// Wayland `zwp_pointer_constraints_v1` + `zwp_relative_pointer_v1`、
     /// Web Pointer Lock（`movementX/Y`，需用户手势）。移动端 no-op。
-    pub fn set_mouse_relative(&self, enable: bool) {
+    ///
+    /// Returns whether the platform actually entered relative mode —
+    /// `false` means the compositor / browser refused the pointer lock (or
+    /// there is no pointer device yet), so no [`Event::MouseMotionRaw`]
+    /// will arrive. Callers should not pretend the mode is on.
+    ///
+    /// 返回平台是否**真的**进入了相对模式——`false` 表示合成器 / 浏览器
+    /// 拒绝了指针锁定（或还没有指针设备），不会再有
+    /// [`Event::MouseMotionRaw`]。调用方不该据此假装模式已开。
+    pub fn set_mouse_relative(&self, enable: bool) -> bool {
         self.inner.set_mouse_relative(enable)
     }
 

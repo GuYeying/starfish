@@ -533,7 +533,7 @@ impl WindowInner {
         false
     }
 
-    pub(crate) fn set_mouse_relative(&self, enable: bool) {
+    pub(crate) fn set_mouse_relative(&self, enable: bool) -> bool {
         self.set_mouse_grabbed(enable);
         self.set_cursor_visible(!enable);
         RELATIVE.store(enable, Ordering::Relaxed);
@@ -541,6 +541,9 @@ impl WindowInner {
             // 丢弃进入前的陈旧累计，否则第一帧视角会猛甩一下
             drain_relative(false);
         }
+        // CGAssociateMouseAndMouseCursorPosition 无返回值，且 macOS 的相对
+        // 增量由 CGGetLastMouseDelta 本机直读——不存在"握手失败"，恒成功。
+        true
     }
 
     pub(crate) fn set_cursor_visible(&self, visible: bool) {

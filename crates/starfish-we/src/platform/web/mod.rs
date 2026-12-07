@@ -391,13 +391,22 @@ impl WindowInner {
     ///
     /// `requestPointerLock` 需要**瞬时用户激活**：必须在 click / key
     /// 处理器里调用，否则浏览器拒绝，只生效"隐藏光标"那一半。
-    pub(crate) fn set_mouse_relative(&self, enable: bool) {
+    pub(crate) fn set_mouse_relative(&self, enable: bool) -> bool {
         self.state.shared.borrow_mut().relative = enable;
         self.set_cursor_visible(!enable);
         if enable {
-            let _ = self.state.canvas.request_pointer_lock();
-        } else if let Some(doc) = self.state.canvas.owner_document() {
-            doc.exit_pointer_lock();
+            // `request_pointer_lock` 在 web-sys 里返回 unit——浏览器拒绝
+            // （无用户手势 / 策略禁用）只打 console 警告，同步拿不到结果；
+            // 真正的锁定由 `pointerlockchange` 决定。`on_mouse` 里还会用
+            // `pointer_lock_element().is_some()` 二次把关，所以即使这里
+            // 报 true 也不会漏进假的 raw 增量。
+            self.state.canvas.request_pointer_lock();
+            true
+        } else {
+            if let Some(doc) = self.state.canvas.owner_document() {
+                doc.exit_pointer_lock();
+            }
+            true
         }
     }
 

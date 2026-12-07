@@ -94,16 +94,22 @@ pub fn get_rel() -> (i32, i32) {
 /// 各端机制：Windows `RAWMOUSE`（WM_INPUT）/ macOS
 /// `CGGetLastMouseDelta` / Wayland `zwp_relative_pointer_v1` / Web
 /// Pointer Lock。移动端 no-op。
-pub fn set_relative(enable: bool) {
-    RELATIVE.with(|r| r.set(enable));
+///
+/// 返回底层是否**真的**进入了相对模式：合成器 / 浏览器拒绝锁定时是
+/// `false`，此时 `is_relative()` 也为 `false`，`get_rel()` 仍是位置差分
+/// ——调用方不该据此假装模式已开。
+pub fn set_relative(enable: bool) -> bool {
     REL.with(|r| r.set((0.0, 0.0)));
     // 绝对模式的差分基准同步到当前位置——切回绝对模式时不甩假位移
     let pos = get_pos();
     LAST_READ.with(|l| l.set(pos));
-    let _ = super::display::with_window(|w| w.set_mouse_relative(enable));
+    let ok = super::display::with_window(|w| w.set_mouse_relative(enable)).unwrap_or(false);
+    RELATIVE.with(|r| r.set(ok));
+    ok
 }
 
-/// 相对模式态（引擎侧记录；窗口层无廉价查询口）
+/// 相对模式态——**底层实际状态**（不是调用意图：请求被平台拒绝时为
+/// `false`）
 pub fn is_relative() -> bool {
     RELATIVE.with(|r| r.get())
 }

@@ -370,14 +370,14 @@ impl WindowInner {
     /// 相对鼠标模式：抓屏 + 隐藏光标 + **原始输入**。`WM_INPUT` 流
     /// （`RAWMOUSE.lLastX/lLastY`）让转向不再受窗口边界支配——此时光标
     /// 只是视觉产物。
-    pub(crate) fn set_mouse_relative(&self, enable: bool) {
+    pub(crate) fn set_mouse_relative(&self, enable: bool) -> bool {
         self.set_mouse_grabbed(enable);
         self.set_cursor_visible(!enable);
         // SAFETY: hwnd / state valid for the window's lifetime.
         // SAFETY: hwnd / state 在窗口存活期内有效。
         unsafe {
             (*self.state).mouse_relative = enable;
-            register_raw_mouse(if enable { Some(self.hwnd) } else { None });
+            register_raw_mouse(if enable { Some(self.hwnd) } else { None })
         }
     }
 
@@ -1060,7 +1060,13 @@ impl WindowInner {
 /// `RIDEV_INPUTSINK` 让窗口失焦后仍收到报文——对"丢了焦点但还握着抓取"
 /// 的游戏窗口正是所需；脚本应在 `FocusLost` 时自行退出相对模式。
 /// 注销用 `RIDEV_REMOVE`（目标传空）。
-unsafe fn register_raw_mouse(hwnd: Option<HWND>) {
+/// Registers / unregisters the raw mouse device. `false` means the OS
+/// refused the registration — the caller must not claim relative mode is
+/// on.
+///
+/// 注册 / 注销 raw 鼠标设备。`false` 表示系统拒绝了注册——调用方不得据此
+/// 声称相对模式已开。
+unsafe fn register_raw_mouse(hwnd: Option<HWND>) -> bool {
     let (flags, target) = match hwnd {
         Some(h) => (input::RIDEV_INPUTSINK, h),
         None => (input::RIDEV_REMOVE, ptr::null_mut()),
@@ -1073,7 +1079,7 @@ unsafe fn register_raw_mouse(hwnd: Option<HWND>) {
     };
     // SAFETY: `dev` 是栈上有效描述符，1 项，结构尺寸由编译器给出。
     unsafe {
-        input::RegisterRawInputDevices(&dev, 1, mem::size_of::<input::RAWINPUTDEVICE>() as u32);
+        input::RegisterRawInputDevices(&dev, 1, mem::size_of::<input::RAWINPUTDEVICE>() as u32) != 0
     }
 }
 
