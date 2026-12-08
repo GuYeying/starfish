@@ -360,6 +360,19 @@ impl Window {
         self.inner.set_cursor_visible(visible)
     }
 
+    /// The native `HWND` of this window as `isize` (0 when unavailable).
+    ///
+    /// Handed out as a plain integer so callers never need the `windows-sys`
+    /// type; this is exactly what the wallpaper layer (`wallopino`) expects.
+    ///
+    /// 本窗口原生 `HWND` 的 `isize` 形态（不可用时为 0）。以纯整数交出，
+    /// 调用方无需认识 `windows-sys` 的类型——桌面壁纸层（`wallopino`）要的
+    /// 正是它。
+    #[cfg(target_os = "windows")]
+    pub fn hwnd(&self) -> isize {
+        self.inner.hwnd()
+    }
+
     /// Whether the cursor is visible.
     /// 光标是否可见。
     pub fn is_cursor_visible(&self) -> bool {

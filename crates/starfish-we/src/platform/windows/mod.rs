@@ -793,6 +793,13 @@ impl WindowInner {
         unsafe { (*self.state).corner_radius }
     }
 
+    /// Native `HWND` as `isize` (0 before the window is created).
+    ///
+    /// 原生 `HWND` 的 `isize` 形态（窗口创建完成前为 0）。
+    pub(crate) fn hwnd(&self) -> isize {
+        self.hwnd as isize
+    }
+
     /// DPI scale factor (follows the current monitor under Per-Monitor V2
     /// awareness).
     /// DPI 缩放比（Per-Monitor V2 感知下跟随所在显示器）。
