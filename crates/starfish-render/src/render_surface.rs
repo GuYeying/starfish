@@ -393,6 +393,13 @@ impl RenderSurface{
         self.swapchain_view = None;
 
         // 3. 仅当存在命令时才提交（空帧避免无意义submit）
+        starfish_debug::log_debug!(&format!(
+            "[rs] present #{n} cmds={} msaa={} {}x{}",
+            all_commands.len(),
+            self.msaa_view.is_some(),
+            self.config.width,
+            self.config.height
+        ));
         if !all_commands.is_empty() {
             let _submission_idx = self.queue.submit(all_commands);
         }

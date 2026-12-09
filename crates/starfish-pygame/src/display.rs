@@ -275,6 +275,65 @@ pub fn with_windows<R>(f: impl FnOnce(&[(String, &'static Window)]) -> R) -> Opt
     })
 }
 
+/// 按 id 定位窗口（"main" = 主窗快捷；其余走多窗口注册表）。
+/// 返回 None = 该 id 没有装配过的窗口。
+pub fn with_window_id<R>(id: &str, f: impl FnOnce(&Window) -> R) -> Option<R> {
+    if id == "main" {
+        return with_window(f);
+    }
+    WINDOWS.with(|w| {
+        w.borrow()
+            .iter()
+            .find(|(k, _)| k == id)
+            .map(|(_, win)| f(*win))
+    })
+}
+
+/// 运行期窗口显隐。多窗口窗口建出来是**常驻**的（引擎没有销毁 API），
+/// 所以"关闭"语义 = 隐藏：面板窗口按需弹出走这条口子。
+pub fn set_window_visible(id: &str, visible: bool) -> Result<(), String> {
+    with_window_id(id, |w| w.set_visible(visible))
+        .ok_or_else(|| format!("窗口 {id:?} 不存在（先 set_mode / create_window）"))
+}
+
+/// 运行期窗口读回：None = 窗口不存在
+pub fn window_visible(id: &str) -> Option<bool> {
+    with_window_id(id, |w| w.is_visible())
+}
+
+/// 运行期窗口移动（面板摆位——逻辑像素，左上角）
+pub fn set_window_pos(id: &str, x: i32, y: i32) -> Result<(), String> {
+    with_window_id(id, |w| w.set_position((x, y)))
+        .ok_or_else(|| format!("窗口 {id:?} 不存在（先 set_mode / create_window）"))
+}
+
+/// 运行期窗口尺寸（面板缩放）
+pub fn set_window_size(id: &str, w: u32, h: u32) -> Result<(), String> {
+    with_window_id(id, |win| win.set_size((w, h)))
+        .ok_or_else(|| format!("窗口 {id:?} 不存在（先 set_mode / create_window）"))
+}
+
+/// 运行期把窗口抬到最前并抢焦点（面板窗口弹出后要能马上吃键盘——
+/// 壁纸主窗是 click-through 的，永远拿不到焦点）。
+pub fn focus_window(id: &str) -> Result<(), String> {
+    with_window_id(id, |w| {
+        w.raise();
+        w.set_visible(true);
+    })
+    .ok_or_else(|| format!("窗口 {id:?} 不存在（先 set_mode / create_window）"))
+}
+
+/// 运行期窗口标题（NOFRAME 看不到标题栏，但 Alt+Tab / 任务栏列表里有用）
+pub fn set_window_title(id: &str, title: &str) -> Result<(), String> {
+    with_window_id(id, |w| w.set_title(title))
+        .ok_or_else(|| format!("窗口 {id:?} 不存在（先 set_mode / create_window）"))
+}
+
+/// 已建窗口数（诊断）
+pub fn window_count() -> usize {
+    WINDOWS.with(|w| w.borrow().len())
+}
+
 /// ①' 多窗口窗口创建（multi-window 批次——id 注册表形态；平台不支持
 /// = 运行时 Err（绑定层映射 Python 异常——用户定约：编译期 feature +
 /// 平台常量注入，运行时检测抛错））
@@ -383,9 +442,20 @@ async fn create_screen_at(
         gpu_settings =
             gpu_settings.with_dx12_swapchain_kind(wgpu::Dx12SwapchainKind::DxgiFromVisual).with_backends(wgpu::Backends::DX12);
     }
-    let screen = Box::leak(Box::new(
-        Screen::new_with(window, surface_settings, gpu_settings).await?,
-    ));
+    // 多窗批次：首个装配的主窗建 instance/adapter/device（全局 GPU 槽
+    // 首次为准）；后续窗口共享同一 device、只挂自己的表面——每窗独立
+    // device 会让全局材质/纹理跨设备提交，2026-12-09 实测：fill 静默
+    // 黑屏、draw_ui 直接 wgpu CommandBufferId panic
+    let has_main = SCREENS.with(|m| m.borrow().contains_key("main"));
+    let screen = if has_main {
+        Box::leak(Box::new(
+            Screen::new_shared(window, surface_settings).await?,
+        ))
+    } else {
+        Box::leak(Box::new(
+            Screen::new_with(window, surface_settings, gpu_settings).await?,
+        ))
+    };
     if transparent {
         screen.set_transparent_bg();
     }

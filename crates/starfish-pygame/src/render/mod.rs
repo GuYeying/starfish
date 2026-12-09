@@ -90,6 +90,12 @@ pub type IRect = [i32; 4];
 /// + 默认相机 rig（Auto 兜底 MVP 解算——段级相机 None 段消费；会话
 /// set_camera 的 Some 段自持 MVP，不经 rig）
 pub(crate) struct Gpu {
+    /// 共享渲染上下文（**多窗口批次**：所有窗口共用一套 instance /
+    /// adapter / device / queue，新窗只挂表面——[`GPU_SLOT`] 是进程级
+    /// 单例，每窗独立 device 会让材质/纹理/命令缓冲跨设备提交：轻则
+    /// 静默不出图（fill 全黑），重则 wgpu `CommandBufferId` 找不到
+    /// panic，2026-12-09 实测）
+    pub context: std::sync::Arc<starfish_render::RenderContext>,
     pub device: Arc<wgpu::Device>,
     pub queue: Arc<wgpu::Queue>,
     /// 主屏 access（默认颜色格式 = 交换链格式）
@@ -141,6 +147,7 @@ thread_local! {
 
 /// 建立（或复用）GPU 槽（`Screen::new` 调用；首次为准）
 pub(crate) fn init_gpu(
+    context: std::sync::Arc<starfish_render::RenderContext>,
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     access: Arc<RenderResourceAccess>,
@@ -149,7 +156,13 @@ pub(crate) fn init_gpu(
     GPU_SLOT.with(|slot| {
         let mut slot = slot.borrow_mut();
         if slot.is_none() {
-            *slot = Some(Arc::new(Gpu::new(device, queue, access, offscreen_access)));
+            *slot = Some(Arc::new(Gpu::new(
+                context,
+                device,
+                queue,
+                access,
+                offscreen_access,
+            )));
         }
         slot.as_ref().expect("GPU 槽刚写入").clone()
     })
@@ -219,6 +232,7 @@ pub fn pixel_ortho_mvp(logical: (u32, u32)) -> Mat4 {
 
 impl Gpu {
     fn new(
+        context: std::sync::Arc<starfish_render::RenderContext>,
         device: Arc<wgpu::Device>,
         queue: Arc<wgpu::Queue>,
         access: Arc<RenderResourceAccess>,
@@ -239,6 +253,7 @@ impl Gpu {
         // 默认相机 rig：uniform/bind 唯一（段 None 的布局示例 + Auto MVP
         // 现写）；会话 set_camera 的 Some 段自建一次性 bind
         let gpu0 = Self {
+            context,
             device: device.clone(),
             queue: queue.clone(),
             access: access.clone(),

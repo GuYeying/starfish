@@ -44,6 +44,9 @@ starfish-audio = { workspace = true }
 starfish-video = { workspace = true }
 
 wgpu = { workspace = true }
+# 多窗口：从 window 取 raw 句柄挂第二个表面（Screen::new_shared——共享
+# 全局 device，不开新 context）
+raw-window-handle = { workspace = true }
 glam = { workspace = true }
 image = { workspace = true }
 bytemuck = { workspace = true }

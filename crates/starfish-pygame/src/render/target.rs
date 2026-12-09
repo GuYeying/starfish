@@ -477,12 +477,67 @@ impl Screen {
         let offscreen_access = Arc::new(
             context.resource_access(wgpu::TextureFormat::Rgba8Unorm, super::material::DEPTH_FORMAT),
         );
+        let dev = context.device().clone();
+        let q = context.queue().clone();
         let gpu = init_gpu(
-            context.device().clone(),
-            context.queue().clone(),
+            Arc::new(context),
+            dev,
+            q,
             Arc::new(access),
             offscreen_access,
         );
+        let physical = surface.size();
+        Ok(Self {
+            gpu,
+            surface: RefCell::new(surface),
+            begun: Cell::new(false),
+            pending_resize: Cell::new(None),
+            batch: RefCell::new(Batch::new()),
+            clip: Cell::new(None),
+            format,
+            samples,
+            transparent_bg: Cell::new(false),
+            logical: Cell::new(physical),
+            clear_color: Cell::new(cfg_clear_color),
+            pack_logged: Cell::new(false),
+            pending_overlays: RefCell::new(Vec::new()),
+            frame_seq: Cell::new(0),
+            packed: Cell::new(false),
+        })
+    }
+
+    /// **共享 GPU 上下文的多窗装配**（多窗口批次的唯一自洽路径）：
+    /// 只为本窗口建表面，device / queue / 材质 / 纹理全部复用全局 GPU 槽。
+    ///
+    /// 为什么必须共享：`GPU_SLOT` 是进程级单例（首次为准），材质、白纹理、
+    /// bind 缓存、离屏 `Surface` 全挂在它上面。若第二个窗口走
+    /// [`Self::new_with`] 另建独立 device，全局资源就属于第一个 device，
+    /// 却在第二个窗口的 pass 里提交＝跨设备：轻则静默不出图（`fill` 全黑），
+    /// 重则 wgpu `CommandBufferId` 找不到直接 panic（`draw_ui` 的 egui
+    /// 中间面必现，2026-12-09 实测）。
+    ///
+    /// 须在主窗装配之后调用（[`gpu`] 槽已建立）。
+    pub async fn new_shared(
+        window: &Window,
+        surface_settings: SurfaceSettings,
+    ) -> Result<Self, RenderContextError> {
+        use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+        let cfg_clear_color = surface_settings.clear_color;
+        let gpu = gpu();
+        let raw_display = window.display_handle()?.as_raw();
+        let raw_window = window.window_handle()?.as_raw();
+        let surface = unsafe {
+            RenderEntry::async_surface_from_raw_handles(
+                &gpu.context,
+                raw_window,
+                Some(raw_display),
+                window.size(),
+                surface_settings,
+            )
+            .await?
+        };
+        let format = surface.color_format();
+        let samples = surface.sample_count();
         let physical = surface.size();
         Ok(Self {
             gpu,
@@ -622,6 +677,10 @@ impl Screen {
             starfish_debug::log_warn!("[screen] present 跳过（未 begin）");
             return;
         }
+        starfish_debug::log_debug!(&format!(
+            "[screen] present begun={begun} batch={batch_len} seq={}",
+            self.frame_seq.get()
+        ));
         self.pack(true); // 兜底 pack 与 render 会话同形态（主屏深度恒开）
         // 延迟叠加（定约见 defer_overlay）：本帧全部 pack 之后、present
         // 之前执行——登记序即画家序，恒在游戏内容之上。
@@ -753,9 +812,12 @@ impl Screen {
     /// 打包（会话模式决定；同帧多会话各自打包，顺序即画家序）。
     pub(crate) fn pack(&self, depth: bool) {
         let Some(view) = self.surface.borrow().get_current_color_texture_view() else {
+            starfish_debug::log_warn!("[screen] pack 无 color view（begin 未就绪）——本批丢弃");
             self.batch.borrow_mut().clear();
             return;
         };
+        let verts = self.batch.borrow().len();
+        starfish_debug::log_debug!(&format!("[screen] pack verts={verts} depth={depth}"));
         let depth_att = if depth {
             // 深度随本 pass 清 1.0（2026-11-12 修：原 Load 承接的假设
             // "base 帧清屏已清深度"不成立——全链无深度清屏点，wgpu 零
