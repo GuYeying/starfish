@@ -27,13 +27,25 @@ pub use starfish_we as we;
 
 /// 平台入口宏：统一 async 应用体，三平台驱动器内化。
 ///
-/// # 形态（二选一，按首个片段自动分派）
+/// # 形态（二选一，按首个片段自动分派；均可带可选的 `shutdown`）
 ///
 /// - **块形态** `app_entry!({ 语句... })`：语句块，无错误出口——
 ///   初始化失败用 `expect`/panic（Web 经 panic hook 落控制台）。
 /// - **表达式形态** `app_entry!(app_body())`：async 表达式，其
 ///   `Output = Result<(), E>`（`E: Display`）——退出错误由驱动器统一
 ///   [`console_log`](debug::console_log) 后干净退出。
+///
+/// # 退出前收尾（可选 `shutdown`）
+///
+/// `app_entry!(body(), shutdown = || { ... })`：正常退出前的最后一段同步
+/// 代码，在驱动器返回后、`process::exit(0)` 之前执行（Android 复用同一
+/// `main`，自动覆盖）。
+/// - **为什么要有**：`exit` 跳过所有 `Drop`——音频线程（cpal Stream）不
+///   join，所以不能把 exit 换成正常返回；GPU flush / 存档 / 音频停流只能
+///   塞进这个回调。
+/// - 错误出口（`Err` → `exit(1)`）**不执行**：状态未知，直接非零退出。
+/// - panic 出口不执行（未包 `catch_unwind`）。
+/// - 不带 `shutdown` 时展开与旧形态逐 token 相同，老调用点零影响。
 ///
 /// # 展开结果（按平台）
 ///
@@ -52,17 +64,21 @@ pub use starfish_we as we;
 ///   crate 无需依赖 pollster / wasm-bindgen-futures。
 /// - **Web 构建要求用户 crate 可见 `wasm-bindgen` 依赖**（`start` 属性
 ///   路径在用户 crate 解析）。
+/// - Web 端 `shutdown` 会随 `spawn_local` 的 async 块移动，须 `'static`
+///   （桌面/Android 无此约束——回调在主线程同步执行）。
 /// - `block` 规则在前：`{ … }` 同时匹配两种片段，按序块形态优先；
 ///   `app_body()` 等调用表达式自动落表达式形态。
 #[macro_export]
 macro_rules! app_entry {
     // ── 块形态：无错误出口，错误走 panic ──────────────────────
-    ($body:block) => {
+    ($body:block $(, shutdown = $sd:expr)?) => {
         // 全平台统一 main：桌面是 OS bin 入口；Android 由 android_main
         // 装配后调用（cdylib 内普通函数）；Web 是 bin 存根，永不执行。
         #[cfg(not(target_arch = "wasm32"))]
         fn main() {
             $crate::app::block_on(async move { $body });
+            // 退出前收尾（可选）：exit 跳过所有 Drop，能做的只有这里
+            $( $sd(); )?
             std::process::exit(0);
         }
 
@@ -79,7 +95,11 @@ macro_rules! app_entry {
         #[wasm_bindgen::prelude::wasm_bindgen(start)]
         fn __starfish_app_entry() -> Result<(), wasm_bindgen::prelude::JsValue> {
             $crate::debug::install_panic_hook();
-            $crate::app::spawn_local(async move { $body });
+            $crate::app::spawn_local(async move {
+                $body
+                // Web 无 process::exit——收尾挂在正常走完之后
+                $( $sd(); )?
+            });
             Ok(())
         }
 
@@ -89,7 +109,7 @@ macro_rules! app_entry {
     };
 
     // ── 表达式形态：async expr，Output = Result<(), E>（E: Display）──
-    ($body:expr) => {
+    ($body:expr $(, shutdown = $sd:expr)?) => {
         #[cfg(not(target_arch = "wasm32"))]
         fn main() {
             match $crate::app::block_on($body) {
@@ -101,6 +121,8 @@ macro_rules! app_entry {
                     std::process::exit(1);
                 }
             }
+            // 退出前收尾（可选）：exit 跳过所有 Drop，能做的只有这里
+            $( $sd(); )?
             // 收尾：音频线程（cpal Stream）不 join，走进程清理。
             std::process::exit(0);
         }
@@ -125,6 +147,8 @@ macro_rules! app_entry {
                         ))
                     }
                 }
+                // Web 无 process::exit——收尾挂在正常走完之后
+                $( $sd(); )?
             });
             Ok(())
         }
