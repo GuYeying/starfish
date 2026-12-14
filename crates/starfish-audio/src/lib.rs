@@ -67,6 +67,51 @@ use self::music::MusicSource;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GroupHandle(pub(crate) u32);
 
+/// 一次批量通道写入的单条（3D 场景每帧更新几百个音源用——
+/// 音量（距离衰减）/ 声像（方位）/ 静音（遮挡，可选关联）同一帧落地）。
+///
+/// 形状对齐 FMOD/Wwise 的 "per-frame channel state push"，不是
+/// SDL_mixer 的逐 setter：后者每改一个值都要 `&mut self` 锁一次，
+/// 主线程几百次锁会与音频回调线程（持同一把锁跑整段 `Inner::mix`）
+/// 对撞——主线程卡顿、回调被拖慢则爆音。批量写 = 每帧一次锁。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChannelUpdate {
+    /// 通道下标（必须 < [`AudioMixer::num_channels`]；越界 = 整批拒绝，
+    /// 见 [`ChannelOutOfRange`]——不做静默丢弃，否则"某个音源没声"只能靠猜）
+    pub channel: usize,
+    /// 线性音量（0.0~1.0，越界钳位）
+    pub volume: f32,
+    /// 声像（-1.0 左 ~ 0.0 中 ~ 1.0 右，越界钳位）
+    pub pan: f32,
+    /// 静音开关（与 volume 独立；混音时整条通道跳过）
+    pub muted: bool,
+}
+
+/// 批量通道写入被拒：下标越界（调用方通道口径与混音器不一致）。
+///
+/// 拒绝是**整批**的（先校验后写）：一条错下标 = 一行/一帧的距离衰减全不
+/// 落地。调用方必须处理——`Result` 是 `#[must_use]`，`let _ =` 之外想
+/// 静默忽略编译器会警告。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChannelOutOfRange {
+    /// 越界的那条下标
+    pub channel: usize,
+    /// 混音器当前的通道数
+    pub num_channels: usize,
+}
+
+impl std::fmt::Display for ChannelOutOfRange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "通道下标 {} 越界（混音器只有 {} 个通道）",
+            self.channel, self.num_channels
+        )
+    }
+}
+
+impl std::error::Error for ChannelOutOfRange {}
+
 struct Inner {
     sfx_channels: Vec<SfxChannel>,
     music: MusicPlayer,
@@ -98,6 +143,30 @@ impl Inner {
             Some(g) => group_volumes.get(g.0 as usize - 1).copied().unwrap_or(1.0),
             None => 1.0,
         }
+    }
+
+    /// 批量通道写入（纯逻辑——`AudioMixer` 侧持锁调用；单测直调本口）。
+    ///
+    /// **先整体校验再写**：任何一条下标越界 → 整批拒绝（不做半套距离衰减，
+    /// 也不静默丢条）。
+    fn apply_channel_updates(
+        &mut self,
+        updates: &[ChannelUpdate],
+    ) -> Result<(), ChannelOutOfRange> {
+        let num_channels = self.sfx_channels.len();
+        if let Some(u) = updates.iter().find(|u| u.channel >= num_channels) {
+            return Err(ChannelOutOfRange {
+                channel: u.channel,
+                num_channels,
+            });
+        }
+        for u in updates {
+            let ch = &mut self.sfx_channels[u.channel];
+            ch.volume = u.volume.clamp(0.0, 1.0);
+            ch.pan = u.pan.clamp(-1.0, 1.0);
+            ch.muted.store(u.muted, Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     fn mix(&mut self, output: &mut [StereoFrame], master_vol: f32, sfx_vol: f32, music_vol: f32) {
@@ -484,6 +553,26 @@ impl AudioMixer {
         if let Some(ch) = self.inner.lock().unwrap().sfx_channels.get_mut(channel) {
             ch.pan = pan.clamp(-1.0, 1.0);
         }
+    }
+
+    /// 批量通道写入（**每帧一次锁**）：`volume` / `pan` / `muted` 同帧落地。
+    /// 3D 场景几百个音源每帧改参的唯一入口。
+    ///
+    /// 逐条 `set_channel_volume` / `set_channel_pan` 的代价不是函数调用，
+    /// 而是每次一把 `Mutex`：主线程几百次锁里必然撞上音频回调线程持锁跑
+    /// 整段 `Inner::mix`，反过来也会拖慢回调——轻则主线程顿挫，重则爆音。
+    /// 本口把风险压到 "每帧一次锁"。
+    ///
+    /// 任一下标越界 → `Err` 且**整批不落地**（先校验后写）；`Result` 带
+    /// `#[must_use]`，忽略会触发编译警告——不再有"静默丢条"这条暗路。
+    /// Batched channel write: one lock per frame; rejects the whole batch on
+    /// any out-of-range channel instead of silently dropping entries.
+    pub fn apply_channel_updates(
+        &mut self,
+        updates: &[ChannelUpdate],
+    ) -> Result<(), ChannelOutOfRange> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.apply_channel_updates(updates)
     }
 
     pub fn set_channel_group(
@@ -942,5 +1031,64 @@ mod tests {
         let mut out = vec![TestFrame::SILENT; 16];
         inner.mix(&mut out, 1.0, 1.0, 1.0);
         assert!(out.iter().all(|f| f.left == 0.0 && f.right == 0.0), "muted 应静音");
+    }
+
+    /// 批量通道写入：volume/pan/muted 同帧落地 + 越界钳位
+    #[test]
+    fn batch_channel_updates_land_and_clamp() {
+        let mut inner = Inner::new(2);
+        let samples = vec![0.5f32; 200];
+        let data = Arc::new(SoundData::from_interleaved_f32(&samples, 44100));
+        inner.sfx_channels[0] = SfxChannel::with_sound(data, 0);
+
+        let r = inner.apply_channel_updates(&[
+            ChannelUpdate { channel: 0, volume: 0.25, pan: 0.5, muted: true },
+            ChannelUpdate { channel: 1, volume: 1.0, pan: -0.5, muted: false },
+        ]);
+        assert!(r.is_ok(), "合法批次必须全落地");
+
+        let ch0 = &inner.sfx_channels[0];
+        assert!((ch0.volume - 0.25).abs() < 1e-6);
+        assert!((ch0.pan - 0.5).abs() < 1e-6);
+        assert!(ch0.muted.load(Ordering::Relaxed));
+
+        let ch1 = &inner.sfx_channels[1];
+        assert!((ch1.volume - 1.0).abs() < 1e-6);
+        assert!((ch1.pan + 0.5).abs() < 1e-6);
+        assert!(!ch1.muted.load(Ordering::Relaxed));
+
+        // 钳位：与 set_channel_* 同口径
+        let r = inner.apply_channel_updates(&[
+            ChannelUpdate { channel: 1, volume: 3.0, pan: -9.0, muted: false },
+        ]);
+        assert!(r.is_ok());
+        let ch1 = &inner.sfx_channels[1];
+        assert!((ch1.volume - 1.0).abs() < 1e-6);
+        assert!((ch1.pan + 1.0).abs() < 1e-6);
+
+        // 混音语义仍一致：muted 通道跳过（全静音）
+        let mut out = vec![TestFrame::SILENT; 16];
+        inner.mix(&mut out, 1.0, 1.0, 1.0);
+        assert!(
+            out.iter().all(|f| f.left == 0.0 && f.right == 0.0),
+            "ch0 muted + ch1 无声源 → 静音"
+        );
+    }
+
+    /// 越界下标：整批拒绝（先校验后写），合法条目也不得半套落地
+    #[test]
+    fn batch_channel_updates_reject_out_of_range_atomically() {
+        let mut inner = Inner::new(2);
+        let r = inner.apply_channel_updates(&[
+            // 合法但排在越界条目**之前**——若边写边校验，这条会先落地
+            ChannelUpdate { channel: 0, volume: 0.1, pan: 0.0, muted: false },
+            ChannelUpdate { channel: 9, volume: 0.2, pan: 0.0, muted: true },
+        ]);
+        let err = r.expect_err("越界必须报错，不能静默丢条");
+        assert_eq!(err.channel, 9);
+        assert_eq!(err.num_channels, 2);
+        // 整批不落地：ch0 保持默认（未被这次写污染）
+        assert!((inner.sfx_channels[0].volume - 1.0).abs() < 1e-6);
+        assert!(!inner.sfx_channels[0].muted.load(Ordering::Relaxed));
     }
 }
