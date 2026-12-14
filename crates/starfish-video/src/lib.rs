@@ -17,7 +17,9 @@
 //! - 其余平台：`open` 返回 [`VideoError::UnsupportedPlatform`]
 //!
 //! v1 边界（§九 待定项同步）：
-//! - 解码输出 NV12（系统内存）→ CPU 转 RGBA → wgpu 纹理
+//! - Windows 硬解 = DXVA：SourceReader 挂 `MF_SOURCE_READER_D3D_MANAGER`
+//!   （D3D11 设备 + `IMFDXGIDeviceManager`），解码出 GPU 纹理后每帧拷到
+//!   staging 读回 NV12 系统内存 → CPU 转 RGBA → wgpu 纹理
 //!   （YUV→RGB 着色器转换与显存零拷贝 = v2）
 //! - 格式承诺收敛：仅 H.264/MP4（各平台统一的最通用格式）
 //! - 音轨（2026-09-20）：`open_with_audio` 挂接 mixer 流式声部——画面各平台
