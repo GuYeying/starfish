@@ -627,6 +627,23 @@ pub fn flip() {
     get_screen().present();
 }
 
+/// 逐窗帧提交——多窗纪律的 **present 侧唯一实现**：按创建序遍历全部
+/// 注册窗口，每个已装配 Screen 各 present 一次。脚本不必逐窗手写
+/// `flip()`（漏一窗 = 该窗停在上帧/冻结），也不用重复调用主窗 flip。
+///
+/// 与 [`crate::event::pump`]（poll 侧唯一实现，内部走
+/// [`starfish_we::pump_all`]）配对：两侧各只有一处遍历，"漏掉某个窗口"
+/// 在结构上不再可能。未 begin 帧的 Screen 由 `present` 自身跳过。
+pub fn flip_all() {
+    let _ = with_windows(|windows| {
+        for (id, _) in windows {
+            if let Some(screen) = screen(Some(id)) {
+                screen.present();
+            }
+        }
+    });
+}
+
 /// 窗口标题（pygame set_caption）
 pub fn set_caption(title: &str) {
     with_window(|w| w.set_title(title));
@@ -875,26 +892,38 @@ pub fn get_init() -> bool {
 /// Android 旋转（TerminateWindow/InitWindow 重建 ANativeWindow）后的
 /// 必经恢复路径——由 `event::translate` 在 Resized 事件处自动调用。
 pub(crate) fn handle_resized(width: u32, height: u32) {
-    if get_init() {
-        // 批次二十四诊断：Android 走 devlog（文件+TCP 真机可取证）
-        #[cfg(target_os = "android")]
-        starfish_debug::log_debug!(&format!(
-            "[display] resize 自愈 → {width}×{height}"
-        ));
-        // request_resize（非 resize）：帧进行中的缩放延迟到帧边界落地——
-        // 帧中重配置 = 深度新/颜色旧附件尺寸不匹配（批次二十三实测命令缓冲无效）
-        get_screen().request_resize(width, height);
-        // 桌面 letterbox 复现钩子生效时：逻辑归 set_mode 所有（物理跟随
-        // 窗口实测）——与 Android 窗口化同一语义
-        if desktop_letterbox().is_some() {
-            return;
-        }
-        // 桌面/web：物理窗口变化 = 逻辑画布跟随（pygame 语义——窗口即
-        // 画布）；Android 逻辑归脚本 set_mode 所有（物理恒原生窗口，
-        // 呈现映射等比缩放）
-        #[cfg(not(target_os = "android"))]
-        get_screen().set_logical_size(width, height);
+    handle_resized_for("main", width, height)
+}
+
+/// 按窗口 id 自愈（多窗批次）：谁被缩放就只动谁的交换链与逻辑尺寸。
+///
+/// 为什么必须带 id：`poll_engine_all` 逐窗排空事件，但翻译层原来无条件
+/// 调 `get_screen()`（恒主窗）。于是**面板窗建出来/被摆位时，它的
+/// Resized 会把壁纸主窗的交换链改成面板的 1180×664**，而主窗仍是
+/// 2560×1600 —— 合成器把 1180 的画面拉到全屏 = "壁纸窗口变得异常大"
+/// （aurora-wall 2026-12-09 实测）。
+pub(crate) fn handle_resized_for(id: &str, width: u32, height: u32) {
+    let Some(screen) = screen(Some(id)) else {
+        return;
+    };
+    // 批次二十四诊断：Android 走 devlog（文件+TCP 真机可取证）
+    #[cfg(target_os = "android")]
+    starfish_debug::log_debug!(&format!(
+        "[display] resize 自愈 {id} → {width}×{height}"
+    ));
+    // request_resize（非 resize）：帧进行中的缩放延迟到帧边界落地——
+    // 帧中重配置 = 深度新/颜色旧附件尺寸不匹配（批次二十三实测命令缓冲无效）
+    screen.request_resize(width, height);
+    // 桌面 letterbox 复现钩子生效时：逻辑归 set_mode 所有（物理跟随
+    // 窗口实测）——与 Android 窗口化同一语义
+    if desktop_letterbox().is_some() {
+        return;
     }
+    // 桌面/web：物理窗口变化 = 逻辑画布跟随（pygame 语义——窗口即
+    // 画布）；Android 逻辑归脚本 set_mode 所有（物理恒原生窗口，
+    // 呈现映射等比缩放）
+    #[cfg(not(target_os = "android"))]
+    screen.set_logical_size(width, height);
 }
 
 /// 窗口访问缝（原事件模块专用，2026-10-24 起公开——外接输入消费者如

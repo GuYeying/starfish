@@ -152,6 +152,13 @@ pub fn pump() -> bool {
         QUEUE.with(|q| q.borrow_mut().push_back(ev));
     }
     let ms_drain = t_drain.ms();
+    // 泵纪律自检（tick 尾）：本帧没被排空（取到 None）且队列还有积压的
+    // 窗口 = 界面停摆。两个 profile 都判定：debug 首个违例 panic（带标题）；
+    // release 汇总 warn（10s 节流，游戏不中断）。
+    #[cfg(feature = "multi-window")]
+    let _ = crate::display::with_windows(|windows| {
+        starfish_we::check_pumped(windows.iter().map(|(_, w)| *w));
+    });
     if ms_drain > 50 {
         // **10s 节流**（2026-11-26）：0 事件偶发慢排水多为 DispatchMessageW
         // 同步等 DWM/IME/设备枚举的系统层代价（PeekMessage 空转本身 µs 级）
@@ -243,18 +250,24 @@ pub fn post_text_dialog_done(text: String) {
 fn poll_engine_all() -> Vec<Event> {
     crate::display::with_windows(|windows| {
         let mut out = Vec::new();
-        for (_id, w) in windows {
-            while let Some(raw) = w.poll_event() {
+        // 逐窗排空 = `starfish_we::pump_all` 的**唯一实现**（本层不再自己
+        // 写 for 循环——新增窗口/新泵入口都自动覆盖，漏窗无从发生）
+        starfish_we::pump_all(
+            windows,
+            |item| item.1,
+            |item, raw| {
+                let id = item.0.as_str();
+                let w = item.1;
                 RAW_LISTENERS.with(|l| {
                     for (_, f) in l.borrow_mut().iter_mut() {
                         f(w, &raw);
                     }
                 });
-                if let Some(ev) = translate(raw) {
+                if let Some(ev) = translate(raw, id) {
                     out.push(ev);
                 }
-            }
-        }
+            },
+        );
         out
     })
     .unwrap_or_default()
@@ -262,14 +275,17 @@ fn poll_engine_all() -> Vec<Event> {
 
 /// 引擎事件 → pygame 事件（返回 None = 不上报给用户）。
 /// 翻译时**顺带喂 key/mouse 状态表**（ADR-7：引擎事件 = 唯一事实源）。
-fn translate(e: WindowEvent) -> Option<Event> {
+///
+/// `wid` = 事件来源窗口 id（`poll_engine_all` 逐窗轮询时带下来）——凡
+/// "按事件改某个 Screen" 的接线都必须用它，否则多窗下恒改主窗。
+fn translate(e: WindowEvent, wid: &str) -> Option<Event> {
     match e {
         WindowEvent::CloseRequested => Some(Event::Quit),
         WindowEvent::Resized { width, height } => {
             // 批次二十接线：渲染表面/正交相机自动跟随物理尺寸（Android
             // 旋转重建 ANativeWindow 的自愈路径；桌面拖拽窗口同享）。
             // ADR-8：display 逻辑尺寸不跟随。
-            display::handle_resized(width, height);
+            display::handle_resized_for(wid, width, height);
             Some(Event::Resized { width, height })
         }
         WindowEvent::FullscreenChanged { fullscreen } => {
@@ -391,22 +407,25 @@ mod tests {
 
     #[test]
     fn translation_maps_core_events() {
-        assert!(matches!(translate(WindowEvent::CloseRequested), Some(Event::Quit)));
+        assert!(matches!(translate(WindowEvent::CloseRequested, "main"), Some(Event::Quit)));
 
-        let ev = translate(WindowEvent::KeyDown {
-            key: KeyCode::ArrowLeft,
-            modifiers: Default::default(),
-            repeat: false,
-        });
+        let ev = translate(
+            WindowEvent::KeyDown {
+                key: KeyCode::ArrowLeft,
+                modifiers: Default::default(),
+                repeat: false,
+            },
+            "main",
+        );
         assert!(matches!(ev, Some(Event::KeyDown { key: KeyCode::ArrowLeft, repeat: false, .. })));
         assert!(key::get_pressed().left(), "KeyDown 应喂进状态表");
         key::release(KeyCode::ArrowLeft);
 
-        let ev = translate(WindowEvent::MouseMoved { x: 12.0, y: 34.0 });
+        let ev = translate(WindowEvent::MouseMoved { x: 12.0, y: 34.0 }, "main");
         assert!(matches!(ev, Some(Event::MouseMotion { x: 12, y: 34 })));
         assert_eq!(mouse::get_pos(), (12, 34), "MouseMoved 应喂进位置表");
 
-        let ev = translate(WindowEvent::MouseDown { button: MouseButton::Left });
+        let ev = translate(WindowEvent::MouseDown { button: MouseButton::Left }, "main");
         assert!(matches!(ev, Some(Event::MouseButtonDown { button: 1, x: 12, y: 34 })));
         assert_eq!(mouse::get_pressed(), (true, false, false));
         mouse::release(1);
@@ -414,16 +433,16 @@ mod tests {
 
     #[test]
     fn unknown_variants_fall_back() {
-        assert!(matches!(translate(WindowEvent::RedrawRequested), Some(Event::Other)));
+        assert!(matches!(translate(WindowEvent::RedrawRequested, "main"), Some(Event::Other)));
     }
 
     #[test]
     fn custom_user_event_passes_code_through() {
         // User 透传：code 上浮（载荷留在窗口层——Any 不跨 pygame 层）
-        let ev = translate(WindowEvent::User(starfish_we::UserEvent::new(
-            7,
-            "payload",
-        )));
+        let ev = translate(
+            WindowEvent::User(starfish_we::UserEvent::new(7, "payload")),
+            "main",
+        );
         assert!(matches!(ev, Some(Event::User { code: 7 })));
 
         // post_user 入 pending 列 → 下一帧 pump 补进队列（保一帧语义；
