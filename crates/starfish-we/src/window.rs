@@ -64,6 +64,11 @@ pub struct Window {
     /// 保持 `&self`——这是 wgpu surface 持有 `&Window` 期间循环仍能 poll
     /// 的前提。
     user_inbox: Mutex<Inbox>,
+    /// 本 tick 是否被**排空到 `None`**（多窗泵纪律自检；`false` = 没人取
+    /// 或取了一半就停——"poll 了但没排空"同样算漏泵，事件仍积压）。
+    /// `check_pumped` 读后清零。
+    #[cfg(feature = "multi-window")]
+    drained: AtomicBool,
 }
 
 /// Global slot for the single-window invariant; `true` while a `Window` is
@@ -146,6 +151,8 @@ impl Window {
                         rx: user_rx,
                         pending: VecDeque::new(),
                     }),
+                    #[cfg(feature = "multi-window")]
+                    drained: AtomicBool::new(false),
                 })
             }
             Err(err) => {
@@ -176,14 +183,44 @@ impl Window {
     /// `poll_event` 必定可见；与平台事件的相对顺序不作全局 FIFO 承诺，
     /// 批量注入时按序逐条派发（期间平台事件短暂延迟、不丢失）。
     pub fn poll_event(&self) -> Option<Event> {
+        let inbox_event = {
+            let mut inbox = self.user_inbox.lock().expect("user-event lock poisoned");
+            while let Ok(user) = inbox.rx.try_recv() {
+                inbox.pending.push_back(user);
+            }
+            inbox.pending.pop_front().map(Event::User)
+        };
+        let event = inbox_event.or_else(|| self.inner.poll_event());
+        // 排空标记只在**取到 None** 时置位：poll 一两条就停 ≠ 泵完
+        // （管纪律的自检要能区分这两种，见 `check_pumped`）
+        #[cfg(feature = "multi-window")]
+        if event.is_none() {
+            self.drained.store(true, Ordering::Relaxed);
+        }
+        event
+    }
+
+    /// 待派发事件条数（取证口——泵纪律自检用）：平台队列 + 用户事件
+    /// 收件箱（含已到达未派发的 `push_event` / `EventProxy` 注入）。
+    /// Number of events awaiting dispatch: platform queue + user inbox.
+    ///
+    /// 平台侧只统计**已翻译**的积压：Win32 后端一次 `poll_event` 会把本
+    /// 线程消息队列泵干（经 wndproc 写各窗自己的 `pending`），因此"某窗
+    /// 被 poll、邻窗没被 poll"会表现为邻窗 `pending` 非空——这正是泵纪律
+    /// 违例的可观测形态。
+    #[cfg(feature = "multi-window")]
+    pub fn pending_len(&self) -> usize {
         let mut inbox = self.user_inbox.lock().expect("user-event lock poisoned");
         while let Ok(user) = inbox.rx.try_recv() {
             inbox.pending.push_back(user);
         }
-        if let Some(user) = inbox.pending.pop_front() {
-            return Some(Event::User(user));
-        }
-        self.inner.poll_event()
+        inbox.pending.len() + self.inner.pending_len()
+    }
+
+    /// 取走并清零"本 tick 已排空"标记（泵纪律自检的内部件）。
+    #[cfg(feature = "multi-window")]
+    pub(crate) fn take_drained_stamp(&self) -> bool {
+        self.drained.swap(false, Ordering::Relaxed)
     }
 
     /// Injects a custom event (same-thread convenience; use

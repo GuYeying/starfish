@@ -167,6 +167,15 @@ impl WindowInner {
         }
     }
 
+    /// 已翻译、待派发的事件条数（泵纪律自检的取证口——`pending` 是每窗
+    /// 独立的：本线程消息泵经 wndproc 只写各自窗口的 state）。
+    /// Number of translated events awaiting dispatch (per-window queue).
+    pub(crate) fn pending_len(&self) -> usize {
+        // SAFETY: state is valid for the window's lifetime, this-thread only.
+        // SAFETY: state 在窗口存活期内有效，且仅本线程访问。
+        unsafe { (*self.state).pending.len() }
+    }
+
     pub(crate) fn size(&self) -> (u32, u32) {
         // SAFETY: state is valid for the window's lifetime, this-thread only.
         // SAFETY: state 在窗口存活期内有效，且仅本线程访问。

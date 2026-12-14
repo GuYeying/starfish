@@ -56,20 +56,29 @@ async fn app_body() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut frames: u32 = 0;
     loop {
-        // 事件：每帧轮询每个窗口（SDL 风格 poll，归属 = 被 poll 的窗口）
-        for i in (0..wins.len()).rev() {
-            let mut close = false;
-            while let Some(event) = wins[i].window.poll_event() {
-                match event {
-                    Event::CloseRequested => close = true,
-                    Event::Resized { width, height } => wins[i].surface.resize(width, height),
-                    _ => {}
-                }
-            }
-            if close {
-                // 摘除即销毁：drop 先 surface 后 window（字段序契约）
-                wins.swap_remove(i);
-            }
+        // 事件：每个窗口本帧都必须泵——走聚合入口（"遍历所有窗口"的
+        // 唯一实现，新增窗口自动覆盖）。回调里只收集，不动 wins（泵的
+        // 借用期间不重入表）。
+        let mut resizes: Vec<(usize, u32, u32)> = Vec::new();
+        let mut closes: Vec<usize> = Vec::new();
+        starfish_we::pump_all(
+            wins.iter().enumerate(),
+            |item| &item.1.window,
+            |item, event| match event {
+                Event::CloseRequested => closes.push(item.0),
+                Event::Resized { width, height } => resizes.push((item.0, width, height)),
+                _ => {}
+            },
+        );
+        // 泵纪律自检（tick 尾）：本帧没排空、队列却还有积压的窗口 =
+        // 界面停摆——debug 首个违例 panic（带标题），release 汇总 warn
+        starfish_we::check_pumped(wins.iter().map(|w| &w.window));
+        for (i, width, height) in resizes {
+            wins[i].surface.resize(width, height);
+        }
+        for i in closes.into_iter().rev() {
+            // 摘除即销毁：drop 先 surface 后 window（字段序契约）
+            wins.swap_remove(i);
         }
         if wins.is_empty() {
             starfish_debug::log_info!(&format!(

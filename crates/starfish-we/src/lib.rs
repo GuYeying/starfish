@@ -123,6 +123,98 @@ pub use wgpu_auto::{AutoSurface, AutoSurfaceError};
 pub use window::Window;
 pub use window::{EventProxy, EventProxyClosed};
 
+/// 多窗聚合泵——"遍历所有窗口排空事件"的**唯一实现**。
+/// The aggregate pump: the single implementation of "drain every window".
+///
+/// 事件归属 = 被 poll 的窗口（无 windowID 间接层）。`windows` 的条目可以是
+/// 任何形态——`&Window`、`(id, &Window)` 等，只要 `window_of` 能从条目取出
+/// 窗口；回调拿到条目本身（引擎可从中取 per-window 的 id 做路由）。
+/// An event belongs to the window it is polled from; items can be anything
+/// (`&Window`, `(id, &Window)`, …) as long as `window_of` projects the window.
+///
+/// ```ignore
+/// // 单窗集 / 多窗集同一份代码，漏窗无从发生
+/// let windows: Vec<&Window> = vec![&a, &b];
+/// starfish_we::pump_all(windows.iter().copied(), |w| w, |_, ev| {
+///     if let Event::CloseRequested = ev { quit = true; }
+/// });
+/// ```
+pub fn pump_all<T, I, G, F>(windows: I, window_of: G, mut on_event: F)
+where
+    I: IntoIterator<Item = T>,
+    G: Fn(&T) -> &Window,
+    F: FnMut(&T, Event),
+{
+    for item in windows {
+        let window = window_of(&item);
+        while let Some(event) = window.poll_event() {
+            on_event(&item, event);
+        }
+    }
+}
+
+/// 泵纪律自检（tick 尾调用）——**两个 profile 都判定**。
+/// Starvation guard for the multi-window pump discipline (all profiles).
+///
+/// 判据是"**排空**"而不是"碰过"：本 tick 取到 `None`（缓冲见底）才算泵过；
+/// poll 一两条就停、或压根没 poll，只要队列还有积压（平台 + 用户收件箱）
+/// 就是违例——该窗界面必停摆（事件不丢，但没人取）。
+/// A window is healthy only if it was polled **until `None`**; stopping
+/// early or skipping the window with events left queued is a violation.
+///
+/// - debug：首个违例立即 panic（打印窗口标题与积压条数）；
+/// - release：汇总一条 `log_warn`（10s 节流，不刷屏），游戏继续跑。
+///
+/// 开销：常态每窗一次 `swap(false)`；只有未排空的窗才查队列长度。
+#[cfg(feature = "multi-window")]
+pub fn check_pumped<'a>(windows: impl IntoIterator<Item = &'a Window>) {
+    #[cfg(not(debug_assertions))]
+    let mut starved: Vec<(String, usize)> = Vec::new();
+
+    for window in windows {
+        if window.take_drained_stamp() {
+            continue; // 本 tick 已取到 None（正常路径）
+        }
+        let backlog = window.pending_len();
+        if backlog == 0 {
+            continue; // 没被 poll，但确实没货——不算违例
+        }
+        #[cfg(debug_assertions)]
+        panic!(
+            "starfish-we: 窗口 {:?} 本帧未排空，{backlog} 条事件积压\
+             （多窗泵纪律违例——每帧每窗都必须 pump 到 None）",
+            window.title()
+        );
+        #[cfg(not(debug_assertions))]
+        starved.push((window.title(), backlog));
+    }
+
+    #[cfg(not(debug_assertions))]
+    if !starved.is_empty() {
+        // 10s 节流：违例通常持续存在（脚本漏泵某窗），逐帧打印会刷屏
+        thread_local! {
+            static LAST_WARN: std::cell::Cell<Option<std::time::Instant>> =
+                const { std::cell::Cell::new(None) };
+        }
+        let now = std::time::Instant::now();
+        let due = LAST_WARN.with(|l| match l.get() {
+            None => true,
+            Some(t) => now.duration_since(t) >= std::time::Duration::from_secs(10),
+        });
+        if due {
+            LAST_WARN.with(|l| l.set(Some(now)));
+            let list: Vec<String> = starved
+                .iter()
+                .map(|(title, n)| format!("{title:?}×{n}"))
+                .collect();
+            starfish_debug::log_warn!(&format!(
+                "[we] 泵纪律违例：未排空窗口 {}",
+                list.join(", ")
+            ));
+        }
+    }
+}
+
 // ── 文本输入生命周期（顶层包装——全平台可用，Android+embedded 走真路径）──
 
 /// 文本输入活跃标志（跨线程 AtomicBool——Java 宿主经 JNI 读取；
