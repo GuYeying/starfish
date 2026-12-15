@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use wgpu::{Device, Queue, Surface, SurfaceCapabilities, SurfaceTexture, TextureFormat};
 use crate::render_pass::attachments::{ColorAttachment, DepthAttachment};
@@ -14,6 +14,19 @@ static FB_DUMP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 /// console_log；Android 上 dev_log 可取证）
 pub fn set_fb_dump(on: bool) {
     FB_DUMP.store(on, Ordering::SeqCst);
+}
+
+/// 回读像素 → (r, g, b, a)。交换链在 Windows/macOS 常为 Bgra8（回读字节
+/// 序 B,G,R,A），而 BMP 取证口、probe 网格口都按 RGBA 解释——不经此换算
+/// 就会把 R/B 写反。present 直上屏走交换链原格式，不经本口，所以真实窗口
+/// 颜色不受影响，问题只出在离线诊断回读这一侧。
+fn readback_rgba(format: TextureFormat, px: &[u8]) -> [u8; 4] {
+    match format {
+        TextureFormat::Bgra8Unorm | TextureFormat::Bgra8UnormSrgb => {
+            [px[2], px[1], px[0], px[3]]
+        }
+        _ => [px[0], px[1], px[2], px[3]],
+    }
 }
 
 pub struct RenderSurface{
@@ -478,9 +491,11 @@ impl RenderSurface{
                     for y in (0..h).rev() {
                         for x in 0..w {
                             let off = y as usize * bpr as usize + x as usize * 4;
-                            bmp.push(data[off + 2]);
-                            bmp.push(data[off + 1]);
-                            bmp.push(data[off]);
+                            let px = readback_rgba(self.color_format, &data[off..off + 4]);
+                            // BMP 24bit 落盘序 = B, G, R
+                            bmp.push(px[2]);
+                            bmp.push(px[1]);
+                            bmp.push(px[0]);
                         }
                         for _ in (w * 3)..row {
                             bmp.push(0);
@@ -496,9 +511,10 @@ impl RenderSurface{
                     let y = (h - 1) * gy / 4;
                     let off = y as usize * bpr as usize + x as usize * 4;
                     if off + 4 <= data.len() {
+                        let px = readback_rgba(self.color_format, &data[off..off + 4]);
                         out.push(format!(
                             "({x},{y})=#{:02X}{:02X}{:02X}",
-                            data[off], data[off + 1], data[off + 2]
+                            px[0], px[1], px[2]
                         ));
                     }
                 }
@@ -739,7 +755,8 @@ impl RenderSurface{
                 let y = (h - 1) * gy / 4;
                 let off = y as usize * bpr + x as usize * 4;
                 if off + 4 <= data.len() {
-                    out.push((x, y, [data[off], data[off + 1], data[off + 2], data[off + 3]]));
+                    let px = readback_rgba(self.color_format, &data[off..off + 4]);
+                    out.push((x, y, px));
                 }
             }
         }
@@ -800,4 +817,36 @@ impl RenderSurface{
     }
 
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readback_rgba_bgra_swaps_back_to_rgb() {
+        // Bgra8 回读字节序 = B, G, R, A → 换回 R, G, B, A
+        let px = [10u8, 20, 30, 40];
+        assert_eq!(
+            readback_rgba(TextureFormat::Bgra8Unorm, &px),
+            [30, 20, 10, 40]
+        );
+        assert_eq!(
+            readback_rgba(TextureFormat::Bgra8UnormSrgb, &px),
+            [30, 20, 10, 40]
+        );
+    }
+
+    #[test]
+    fn readback_rgba_rgba_passthrough() {
+        let px = [10u8, 20, 30, 40];
+        assert_eq!(
+            readback_rgba(TextureFormat::Rgba8Unorm, &px),
+            [10, 20, 30, 40]
+        );
+        assert_eq!(
+            readback_rgba(TextureFormat::Rgba8UnormSrgb, &px),
+            [10, 20, 30, 40]
+        );
+    }
 }
